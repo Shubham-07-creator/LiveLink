@@ -3,6 +3,7 @@ import {
   generateRoomCode,
   isValidRoomCode,
   isPrivateRoomCode,
+  normalizeRoomInput,
   ROOM_CODE_ALPHABET,
   ROOM_CODE_REGEX,
   STANDARD_ROOM_CODE_REGEX,
@@ -77,5 +78,12 @@ describe('Layer 1: Room Code Generator & Validator', () => {
     }
 
     expect(generatedSet.size).toBe(ITERATIONS);
+  });
+
+  it('normalizes pasted full URLs, bare hosts, query strings, hashes, and slashes', () => {
+    expect(normalizeRoomInput('https://livelink.app/2345-6789-abcd?screen=true#top')).toBe('2345-6789-abcd');
+    expect(normalizeRoomInput('localhost:3000/p-2345-6789-abcd/')).toBe('p-2345-6789-abcd');
+    expect(isValidRoomCode('livelink.onrender.com/2345-6789-abcd/?foo=1')).toBe(true);
+    expect(isPrivateRoomCode('https://livelink.app/p-2345-6789-abcd#frag')).toBe(true);
   });
 });

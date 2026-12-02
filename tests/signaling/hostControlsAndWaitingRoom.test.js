@@ -221,4 +221,140 @@ describe('Signaling Layer: Host Controls, Waiting Room & Succession', () => {
     hostClient.disconnect();
     guestClient.disconnect();
   });
+
+  it('ignores client-spoofed isAdmitted=true when room is locked (server-verified admission only)', async () => {
+    const roomCode = 'wspf-test-2345';
+    const hostClient = await signaling.createClient();
+    const attackerClient = await signaling.createClient();
+
+    const hostJoin = signaling.waitForEvent(hostClient, 'user-joined');
+    hostClient.emit('join-call', roomCode, 'HostUser', null, null);
+    await hostJoin;
+
+    const lockPromise = signaling.waitForEvent(hostClient, 'room-lock-changed');
+    hostClient.emit('lock-room', true);
+    await lockPromise;
+
+    // Client tries to bypass waiting room by sending 5th arg _clientAdmitted = true
+    const waitingPromise = signaling.waitForEvent(attackerClient, 'waiting-for-admission');
+    const hostNotifiedPromise = signaling.waitForEvent(hostClient, 'user-waiting');
+    let joinedUnexpectedly = false;
+    attackerClient.once('user-joined', () => { joinedUnexpectedly = true; });
+
+    attackerClient.emit('join-call', roomCode, 'SpoofUser', null, null, true);
+    const waitingPayload = await waitingPromise;
+    const hostWaitPayload = await hostNotifiedPromise;
+
+    expect(waitingPayload.message).toMatch(/locked/i);
+    expect(hostWaitPayload.socketId).toBe(attackerClient.id);
+    expect(joinedUnexpectedly).toBe(false);
+
+    hostClient.disconnect();
+    attackerClient.disconnect();
+  });
+
+  it('automatically unlocks private room after participant refresh/disconnect unless host manually locked it', async () => {
+    const privateRoom = 'p-rfsh-2345-6789';
+    const hostClient = await signaling.createClient();
+    const guestA = await signaling.createClient();
+
+    const hostJoin = signaling.waitForEvent(hostClient, 'user-joined');
+    hostClient.emit('join-call', privateRoom, 'HostUser', null, null);
+    await hostJoin;
+
+    const guestAJoin = signaling.waitForEvent(guestA, 'user-joined');
+    guestA.emit('join-call', privateRoom, 'GuestUser', null, null);
+    await guestAJoin;
+
+    // Wait briefly for server auto-lock at 2 users, then GuestA refreshes (disconnects)
+    const guestLeftPromise = signaling.waitForEvent(hostClient, 'user-left');
+    guestA.disconnect();
+    await guestLeftPromise;
+
+    // GuestB (same user refreshed) rejoins: should NOT get stuck in waiting-for-admission
+    const guestB = await signaling.createClient();
+    const guestBJoin = signaling.waitForEvent(guestB, 'user-joined');
+    let placedInWaitingRoom = false;
+    guestB.once('waiting-for-admission', () => { placedInWaitingRoom = true; });
+
+    guestB.emit('join-call', privateRoom, 'GuestUserRefreshed', null, null);
+    const joinedArgs = await guestBJoin;
+    expect(Array.isArray(joinedArgs) ? joinedArgs[0] : joinedArgs).toBe(guestB.id);
+    expect(placedInWaitingRoom).toBe(false);
+
+    // Contrast: if Host explicitly locks manually, leaving preserves manual lock
+    const manualLock = signaling.waitForEvent(hostClient, 'room-lock-changed');
+    hostClient.emit('lock-room', true);
+    await manualLock;
+
+    const guestBLeft = signaling.waitForEvent(hostClient, 'user-left');
+    guestB.disconnect();
+    await guestBLeft;
+
+    const guestC = await signaling.createClient();
+    const waitPromise = signaling.waitForEvent(guestC, 'waiting-for-admission');
+    guestC.emit('join-call', privateRoom, 'GuestLate', null, null);
+    await waitPromise;
+
+    hostClient.disconnect();
+    guestC.disconnect();
+  });
+
+  it('notifies host with updated waiting-users-list when waiting user disconnects before admission', async () => {
+    const roomCode = 'wdsc-test-2345';
+    const hostClient = await signaling.createClient();
+    const waiter = await signaling.createClient();
+
+    const hostJoin = signaling.waitForEvent(hostClient, 'user-joined');
+    hostClient.emit('join-call', roomCode, 'HostUser', null, null);
+    await hostJoin;
+
+    hostClient.emit('lock-room', true);
+    const waitNotif = signaling.waitForEvent(hostClient, 'waiting-users-list');
+    waiter.emit('join-call', roomCode, 'WaiterUser', null, null);
+    const initialList = await waitNotif;
+    expect(initialList).toHaveLength(1);
+
+    const updatedListPromise = signaling.waitForEvent(hostClient, 'waiting-users-list');
+    waiter.disconnect();
+    const updatedList = await updatedListPromise;
+    expect(updatedList).toEqual([]);
+
+    hostClient.disconnect();
+  });
+
+  it('broadcasts toggle-media-state changes and includes roomMediaStatesMap on join-call', async () => {
+    const roomCode = 'mdia-sync-2345';
+    const peerA = await signaling.createClient();
+    const peerB = await signaling.createClient();
+
+    const joinA = signaling.waitForEvent(peerA, 'user-joined');
+    peerA.emit('join-call', roomCode, 'PeerA', null, null, false, { audioEnabled: false, videoEnabled: true });
+    await joinA;
+
+    // PeerB joins and expects initial media state of PeerA in 9th arg of user-joined
+    const joinBArgsPromise = new Promise((resolve) => {
+      peerB.on('user-joined', (id, ...rest) => {
+        if (id === peerB.id) resolve([id, ...rest]);
+      });
+    });
+    peerB.emit('join-call', roomCode, 'PeerB', null, null, false, { audioEnabled: true, videoEnabled: false });
+    const joinBArgs = await joinBArgsPromise;
+    const mediaStatesMap = joinBArgs[8];
+    expect(mediaStatesMap[peerA.id]).toEqual({ audioEnabled: false, videoEnabled: true });
+    expect(mediaStatesMap[peerB.id]).toEqual({ audioEnabled: true, videoEnabled: false });
+
+    // PeerA toggles camera off -> PeerB receives participant-media-changed
+    const mediaChangePromise = signaling.waitForEvent(peerB, 'participant-media-changed');
+    peerA.emit('toggle-media-state', { audioEnabled: true, videoEnabled: false });
+    const changePayload = await mediaChangePromise;
+    expect(changePayload).toEqual({
+      socketId: peerA.id,
+      audioEnabled: true,
+      videoEnabled: false
+    });
+
+    peerA.disconnect();
+    peerB.disconnect();
+  });
 });

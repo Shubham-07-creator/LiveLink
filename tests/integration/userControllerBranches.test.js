@@ -217,4 +217,71 @@ describe('Backend Integration: User Controller Branch & Function Coverage', () =
     expect(newJohn.username).toBe('john1'); // Counter incremented to avoid collision
     expect(newJohn.avatar).toContain('api.dicebear.com'); // Insecure avatar replaced by fallback
   });
+
+  it('omits raw verification and reset tokens in HTTP JSON when NODE_ENV is production', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const regRes = await request(app).post('/api/v1/users/register').send(testUser);
+      expect(regRes.status).toBe(201);
+      expect(regRes.body.verificationToken).toBeUndefined();
+
+      const forgotRes = await request(app)
+        .post('/api/v1/users/forgot_password')
+        .send({ email: testUser.email });
+      expect(forgotRes.status).toBe(200);
+      expect(forgotRes.body.resetToken).toBeUndefined();
+      expect(forgotRes.body.resetLink).toBeUndefined();
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('persists all preferences (including lowBandwidth and legacy aliases), accepts feedback comment alias, and returns 400 on invalid ObjectIds', async () => {
+    const token = await registerAndLogin();
+
+    const prefRes = await request(app)
+      .put('/api/v1/users/preferences')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        micMuted: true,
+        camOff: true,
+        soundChimes: false,
+        lowBandwidth: true,
+        theme: 'dark'
+      });
+    expect(prefRes.status).toBe(200);
+
+    const profileRes = await request(app)
+      .get('/api/v1/users/profile')
+      .set('Authorization', `Bearer ${token}`);
+    expect(profileRes.status).toBe(200);
+    expect(profileRes.body.preferences).toMatchObject({
+      micMuted: true,
+      cameraOff: true,
+      chimesEnabled: false,
+      lowBandwidth: true,
+      theme: 'dark'
+    });
+
+    const fbRes = await request(app)
+      .post('/api/v1/users/feedback')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ meetingCode: '2345-6789-abcd', rating: 4, comment: 'Smooth video!' });
+    expect(fbRes.status).toBe(201);
+    const savedFb = await Feedback.findOne({ meetingCode: '2345-6789-abcd' });
+    expect(savedFb).toBeTruthy();
+    expect(savedFb.feedback).toBe('Smooth video!');
+
+    const badHist = await request(app)
+      .delete('/api/v1/users/delete_activity')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ id: 'invalid-object-id' });
+    expect(badHist.status).toBe(400);
+
+    const badSched = await request(app)
+      .delete('/api/v1/users/scheduled_meeting/invalid-object-id')
+      .set('Authorization', `Bearer ${token}`);
+    expect(badSched.status).toBe(400);
+  });
 });
