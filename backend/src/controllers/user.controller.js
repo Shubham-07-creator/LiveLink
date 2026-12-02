@@ -1,5 +1,6 @@
 import httpStatus from "http-status";
 import crypto from "crypto";
+import mongoose from "mongoose";
 import { User } from "../models/user.model.js";
 import { Meeting } from "../models/meeting.model.js";
 import { ScheduledMeeting } from "../models/scheduledMeeting.model.js";
@@ -223,9 +224,10 @@ const register = async (req, res) => {
         });
 
         await newUser.save();
+        const isProd = process.env.NODE_ENV === "production";
         return res.status(httpStatus.CREATED).json({ 
             message: "Account created successfully! Please verify your email.",
-            verificationToken: verifyToken
+            ...(isProd ? {} : { verificationToken: verifyToken })
         });
     } catch (e) {
         return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({ message: `Registration error: ${e.message}` });
@@ -252,13 +254,15 @@ const googleAuth = async (req, res) => {
             return res.status(httpStatus.UNAUTHORIZED).json({ message: "Google account email is not verified" });
         }
 
-        // Validate that token was issued for our Google Cloud project (968910378805)
+        // Validate that token was issued for our configured Google Cloud project
+        const configuredClientId = process.env.GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID;
+        const expectedProjectPrefix = configuredClientId.split("-")[0];
         const aud = payload.aud;
         const azp = payload.azp;
         const isProjectMatch = (
-            (typeof aud === "string" && aud.startsWith("968910378805")) ||
-            (typeof azp === "string" && azp.startsWith("968910378805")) ||
-            (Array.isArray(aud) && aud.some(a => typeof a === "string" && a.startsWith("968910378805")))
+            (typeof aud === "string" && (aud === configuredClientId || aud.startsWith(expectedProjectPrefix))) ||
+            (typeof azp === "string" && (azp === configuredClientId || azp.startsWith(expectedProjectPrefix))) ||
+            (Array.isArray(aud) && aud.some(a => typeof a === "string" && (a === configuredClientId || a.startsWith(expectedProjectPrefix))))
         );
 
         if (!isProjectMatch) {
@@ -368,6 +372,7 @@ const getUserProfile = async (req, res) => {
                 cameraOff: false,
                 chimesEnabled: true,
                 captionsEnabled: false,
+                lowBandwidth: false,
                 theme: "system"
             }
         });
@@ -467,11 +472,13 @@ const forgotPassword = async (req, res) => {
 
         const clientOrigin = process.env.CLIENT_URL || "http://localhost:3000";
         const resetLink = `${clientOrigin}/reset-password/${resetToken}`;
+        const isProd = process.env.NODE_ENV === "production";
 
         return res.status(httpStatus.OK).json({
-            message: "Password reset link generated successfully.",
-            resetToken: resetToken,
-            resetLink: resetLink
+            message: isProd
+                ? "If an account exists with this email, password reset instructions have been prepared."
+                : "Password reset link generated successfully.",
+            ...(isProd ? {} : { resetToken, resetLink })
         });
     } catch (e) {
         return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({ message: `Forgot password error: ${e.message}` });
@@ -544,11 +551,11 @@ const sendVerificationEmail = async (req, res) => {
 
         const clientOrigin = process.env.CLIENT_URL || "http://localhost:3000";
         const verifyLink = `${clientOrigin}/verify-email/${verifyToken}`;
+        const isProd = process.env.NODE_ENV === "production";
 
         return res.status(httpStatus.OK).json({
             message: "Verification link generated.",
-            verifyToken: verifyToken,
-            verifyLink: verifyLink
+            ...(isProd ? {} : { verifyToken, verifyLink })
         });
     } catch (e) {
         return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({ message: `Verification send error: ${e.message}` });
@@ -605,6 +612,9 @@ const deleteScheduledMeeting = async (req, res) => {
 
     const id = req.params.id || req.body?.id || req.query?.id;
     if (!id) return res.status(httpStatus.BAD_REQUEST).json({ message: "Meeting ID required" });
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(httpStatus.BAD_REQUEST).json({ message: "Invalid meeting ID format" });
+    }
     try {
         const user = await findUserFromToken(token);
         if (!user) return res.status(httpStatus.UNAUTHORIZED).json({ message: "Invalid or expired session. Please sign in again." });
@@ -695,6 +705,9 @@ const deleteHistory = async (req, res) => {
 
     if (!token) {
         return res.status(httpStatus.UNAUTHORIZED).json({ message: "Authentication token required" });
+    }
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(httpStatus.BAD_REQUEST).json({ message: "Valid history ID is required" });
     }
 
     try {

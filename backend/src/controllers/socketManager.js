@@ -16,7 +16,10 @@ const socketToRoom = new Map();
 // Host Controls & Waiting Room State
 let roomHosts = {};
 let roomLocked = {};
+let manualLocks = {}; // Tracks explicit host locks vs automatic private-room capacity locks
 let waitingRooms = {};
+let admittedUsers = {}; // path -> Set<socketId> (Server-verified waiting room admissions)
+let userMediaStates = {}; // socketId -> { audioEnabled: boolean, videoEnabled: boolean }
 let roomPermissions = {}; // path -> { allowScreenShare: boolean, allowChat: boolean }
 let activePresenters = {}; // path -> socketId (Only one screen presenter at a time)
 let roomAiSummaryEnabled = {}; // path -> boolean (Step 9: Optional Gemini AI summary, off by default)
@@ -34,7 +37,19 @@ const isJoinRateLimited = (ip) => {
     return false;
 };
 
-// Periodic cleanup of join rate limiter map to prevent memory leak
+// Per-socket chat flood rate limiter (max 25 messages per 10 seconds per socket)
+const chatTimestamps = new Map();
+const isChatRateLimited = (socketId) => {
+    const now = Date.now();
+    const timestamps = chatTimestamps.get(socketId) || [];
+    const recent = timestamps.filter(t => now - t < 10000);
+    if (recent.length >= 25) return true;
+    recent.push(now);
+    chatTimestamps.set(socketId, recent);
+    return false;
+};
+
+// Periodic cleanup of rate limiter maps to prevent memory leak
 setInterval(() => {
     const now = Date.now();
     for (const [ip, timestamps] of joinAttempts.entries()) {
@@ -43,6 +58,14 @@ setInterval(() => {
             joinAttempts.delete(ip);
         } else {
             joinAttempts.set(ip, active);
+        }
+    }
+    for (const [sid, timestamps] of chatTimestamps.entries()) {
+        const active = timestamps.filter(t => now - t < 10000);
+        if (active.length === 0) {
+            chatTimestamps.delete(sid);
+        } else {
+            chatTimestamps.set(sid, active);
         }
     }
 }, 5 * 60 * 1000).unref();
@@ -156,8 +179,10 @@ export const connectToSocket = (server) => {
             });
         });
 
-        socket.on("join-call", (rawPath, username, token, avatar, isAdmitted = false) => {
-            const clientIp = socket.handshake.headers["x-forwarded-for"] || socket.handshake.address || "unknown";
+        socket.on("join-call", (rawPath, username, token, avatar, _clientAdmitted = false, initialMediaState = null) => {
+            const rawForwarded = socket.handshake.headers["x-forwarded-for"];
+            const forwardedIp = typeof rawForwarded === "string" ? rawForwarded.split(",")[0].trim() : "";
+            const clientIp = forwardedIp || socket.conn?.remoteAddress || socket.handshake.address || "unknown";
             if (isJoinRateLimited(clientIp)) {
                 socket.emit("join-error", { message: "Too many join requests. Please slow down and try again in a minute." });
                 return;
@@ -178,9 +203,10 @@ export const connectToSocket = (server) => {
                 }
             }
 
-            const safeUsername = typeof username === "string" 
-                ? username.replace(/<\/?[^>]+(>|$)/g, "").trim().slice(0, 50) 
-                : (socket.user?.username || "User");
+            const cleanedUsername = typeof username === "string"
+                ? username.replace(/<\/?[^>]+(>|$)/g, "").trim().slice(0, 50)
+                : "";
+            const safeUsername = cleanedUsername || socket.user?.username || "User";
             const safeAvatar = (typeof avatar === "string" && /^https:\/\/[^\s$.?#].[^\s]*$/i.test(avatar)) ? avatar : null;
 
             const isPrivateCall = path.startsWith("p-");
@@ -190,7 +216,9 @@ export const connectToSocket = (server) => {
                 connections[path] = [];
                 roomHosts[path] = socket.id;
                 roomLocked[path] = false;
+                manualLocks[path] = false;
                 waitingRooms[path] = [];
+                admittedUsers[path] = new Set();
                 roomPermissions[path] = { allowScreenShare: true, allowChat: true };
             }
 
@@ -206,8 +234,9 @@ export const connectToSocket = (server) => {
                 return;
             }
 
-            // WAITING ROOM CHECK: When locked, non-host users wait unless admitted
-            if (roomLocked[path] && socket.id !== roomHosts[path] && !isAdmitted) {
+            // WAITING ROOM CHECK: Server-verified admission only (never trust client-supplied boolean)
+            const isServerAdmitted = Boolean(admittedUsers[path]?.has(socket.id));
+            if (roomLocked[path] && socket.id !== roomHosts[path] && !isServerAdmitted) {
                 if (!waitingRooms[path]) waitingRooms[path] = [];
                 const existingIndex = waitingRooms[path].findIndex(u => u.socketId === socket.id);
                 if (existingIndex === -1) {
@@ -237,19 +266,26 @@ export const connectToSocket = (server) => {
                 }
                 return;
             }
+            if (isServerAdmitted) {
+                admittedUsers[path].delete(socket.id);
+            }
 
             if (!connections[path].includes(socket.id)) {
                 connections[path].push(socket.id);
             }
 
-            // ATOMIC AUTO-LOCK: When the 2nd user joins a private call, auto-lock immediately
+            // ATOMIC AUTO-LOCK: Lock private room once full at 2 (without setting manualLocks)
             if (isPrivateCall && connections[path].length === 2) {
                 roomLocked[path] = true;
             }
             socketToRoom.set(socket.id, path);
 
-            userNames[socket.id] = safeUsername || "User";
+            userNames[socket.id] = safeUsername;
             userAvatars[socket.id] = safeAvatar;
+            userMediaStates[socket.id] = {
+                audioEnabled: initialMediaState?.audioEnabled !== false,
+                videoEnabled: initialMediaState?.videoEnabled !== false
+            };
             timeOnline[socket.id] = new Date();
 
             // Set or preserve room host (creator is first in room)
@@ -259,9 +295,11 @@ export const connectToSocket = (server) => {
 
             let roomUserNamesMap = {};
             let roomUserAvatarsMap = {};
+            let roomMediaStatesMap = {};
             connections[path].forEach((id) => {
                 roomUserNamesMap[id] = userNames[id] || "User";
                 roomUserAvatarsMap[id] = userAvatars[id] || null;
+                roomMediaStatesMap[id] = userMediaStates[id] || { audioEnabled: true, videoEnabled: true };
             });
 
             const hostSocketId = roomHosts[path];
@@ -276,7 +314,8 @@ export const connectToSocket = (server) => {
                     hostSocketId,
                     Boolean(roomLocked[path]),
                     roomPermissions[path] || { allowScreenShare: true, allowChat: true },
-                    Boolean(isPrivateCall)
+                    Boolean(isPrivateCall),
+                    roomMediaStatesMap
                 );
             }
 
@@ -313,6 +352,24 @@ export const connectToSocket = (server) => {
             }
         });
 
+        const teardownRoom = (roomCode, waitingCloseMessage = null) => {
+            if (waitingCloseMessage && Array.isArray(waitingRooms[roomCode])) {
+                waitingRooms[roomCode].forEach((u) => {
+                    io.to(u.socketId).emit("admission-denied", { message: waitingCloseMessage });
+                });
+            }
+            delete connections[roomCode];
+            delete messages[roomCode];
+            delete roomHosts[roomCode];
+            delete roomLocked[roomCode];
+            delete manualLocks[roomCode];
+            delete waitingRooms[roomCode];
+            delete admittedUsers[roomCode];
+            delete roomPermissions[roomCode];
+            delete activePresenters[roomCode];
+            delete roomAiSummaryEnabled[roomCode];
+        };
+
         socket.on("signal", (toId, message) => {
             const [matchingRoom, found] = getSocketRoom(socket.id);
             // Security check: Only forward WebRTC signals between participants in the exact same room
@@ -323,6 +380,10 @@ export const connectToSocket = (server) => {
 
         socket.on("chat-message", (data, sender) => {
             if (typeof data !== "string" || !data.trim()) return;
+            if (isChatRateLimited(socket.id)) {
+                socket.emit("chat-error", "You are sending messages too quickly. Please wait a moment.");
+                return;
+            }
 
             let safeData;
             // Strict image MIME check and 2MB raw (<= 2.8MB base64) limit
@@ -359,11 +420,38 @@ export const connectToSocket = (server) => {
                     data: safeData,
                     "socket-id-sender": socket.id
                 });
+                if (messages[matchingRoom].length > 200) {
+                    messages[matchingRoom].shift();
+                }
 
                 connections[matchingRoom].forEach((elem) => {
                     io.to(elem).emit("chat-message", safeData, safeSender, socket.id);
                 });
             }
+        });
+
+        // MEDIA MUTE / CAMERA OFF STATE SYNC ACROSS ROOM
+        socket.on("toggle-media-state", (state) => {
+            if (!state || typeof state !== "object") return;
+            const [matchingRoom, found] = getSocketRoom(socket.id);
+            if (!found || !connections[matchingRoom]) return;
+
+            const prev = userMediaStates[socket.id] || { audioEnabled: true, videoEnabled: true };
+            const nextState = {
+                audioEnabled: state.audioEnabled !== undefined ? Boolean(state.audioEnabled) : prev.audioEnabled,
+                videoEnabled: state.videoEnabled !== undefined ? Boolean(state.videoEnabled) : prev.videoEnabled
+            };
+            userMediaStates[socket.id] = nextState;
+
+            connections[matchingRoom].forEach((elem) => {
+                if (elem !== socket.id) {
+                    io.to(elem).emit("participant-media-changed", {
+                        socketId: socket.id,
+                        audioEnabled: nextState.audioEnabled,
+                        videoEnabled: nextState.videoEnabled
+                    });
+                }
+            });
         });
 
         // CHAT TYPING INDICATORS
@@ -480,7 +568,9 @@ export const connectToSocket = (server) => {
                 return socket.emit("host-action-error", "Only the host can lock or unlock this room.");
             }
 
-            roomLocked[matchingRoom] = Boolean(isLocked);
+            const lockedBool = Boolean(isLocked);
+            roomLocked[matchingRoom] = lockedBool;
+            manualLocks[matchingRoom] = lockedBool;
             connections[matchingRoom].forEach((elem) => {
                 io.to(elem).emit("room-lock-changed", { isLocked: roomLocked[matchingRoom] });
             });
@@ -494,6 +584,11 @@ export const connectToSocket = (server) => {
             if (roomHosts[matchingRoom] !== socket.id) {
                 return socket.emit("host-action-error", "Only the host can admit participants.");
             }
+
+            if (!admittedUsers[matchingRoom]) {
+                admittedUsers[matchingRoom] = new Set();
+            }
+            admittedUsers[matchingRoom].add(targetSocketId);
 
             if (waitingRooms[matchingRoom]) {
                 waitingRooms[matchingRoom] = waitingRooms[matchingRoom].filter(u => u.socketId !== targetSocketId);
@@ -582,6 +677,15 @@ export const connectToSocket = (server) => {
                 connections[matchingRoom].splice(index, 1);
             }
             socketToRoom.delete(targetSocketId);
+            delete userNames[targetSocketId];
+            delete userAvatars[targetSocketId];
+            delete timeOnline[targetSocketId];
+            delete userMediaStates[targetSocketId];
+            admittedUsers[matchingRoom]?.delete(targetSocketId);
+
+            if (matchingRoom.startsWith("p-") && connections[matchingRoom].length < 2 && !manualLocks[matchingRoom]) {
+                roomLocked[matchingRoom] = false;
+            }
 
             if (activePresenters[matchingRoom] === targetSocketId) {
                 delete activePresenters[matchingRoom];
@@ -631,16 +735,13 @@ export const connectToSocket = (server) => {
                     message: customMessage || (isPrivateCall ? `${senderName} ended the call.` : "The host has ended this meeting for all participants.")
                 });
                 socketToRoom.delete(elem);
+                delete userNames[elem];
+                delete userAvatars[elem];
+                delete timeOnline[elem];
+                delete userMediaStates[elem];
             });
 
-            delete connections[matchingRoom];
-            delete messages[matchingRoom];
-            delete roomHosts[matchingRoom];
-            delete roomLocked[matchingRoom];
-            delete waitingRooms[matchingRoom];
-            delete roomPermissions[matchingRoom];
-            delete activePresenters[matchingRoom];
-            delete roomAiSummaryEnabled[matchingRoom];
+            teardownRoom(matchingRoom, "The host has ended this meeting.");
         };
 
         socket.on("end-meeting-for-all", () => handleTerminateRoom(socket));
@@ -756,12 +857,18 @@ export const connectToSocket = (server) => {
         });
 
         socket.on("disconnect", () => {
+            chatTimestamps.delete(socket.id);
             const [key, found] = getSocketRoom(socket.id);
 
             if (found && connections[key]) {
                 const index = connections[key].indexOf(socket.id);
                 if (index !== -1) {
                     connections[key].splice(index, 1);
+                }
+
+                // If private 1-on-1 room drops below 2 and wasn't manually locked, unlock so partner can reconnect
+                if (key.startsWith("p-") && connections[key].length < 2 && !manualLocks[key]) {
+                    roomLocked[key] = false;
                 }
 
                 // If this user was presenting, release the screen lock immediately
@@ -780,9 +887,11 @@ export const connectToSocket = (server) => {
                 delete userNames[socket.id];
                 delete userAvatars[socket.id];
                 delete timeOnline[socket.id];
+                delete userMediaStates[socket.id];
                 socketToRoom.delete(socket.id);
+                admittedUsers[key]?.delete(socket.id);
 
-                // HOST REASSIGNMENT: If host leaves, designate next oldest participant
+                // HOST REASSIGNMENT: If host leaves, designate next oldest participant & sync waiting room queue
                 if (roomHosts[key] === socket.id) {
                     if (connections[key].length > 0) {
                         roomHosts[key] = connections[key][0];
@@ -790,34 +899,28 @@ export const connectToSocket = (server) => {
                         connections[key].forEach((elem) => {
                             io.to(elem).emit("host-changed", { hostSocketId: roomHosts[key], hostName: newHostName });
                         });
+                        if (waitingRooms[key]?.length > 0) {
+                            io.to(roomHosts[key]).emit("waiting-users-list", waitingRooms[key]);
+                        }
                     } else {
-                        delete roomHosts[key];
-                        delete roomLocked[key];
-                        delete waitingRooms[key];
-                        delete messages[key];
-                        delete roomPermissions[key];
-                        delete activePresenters[key];
-                        delete roomAiSummaryEnabled[key];
+                        teardownRoom(key, "The host has left and closed the waiting room.");
                     }
                 }
 
                 // ROOM TEARDOWN: Prevent in-memory chat/room memory leaks
-                if (connections[key].length === 0) {
-                    delete connections[key];
-                    delete messages[key];
-                    delete roomHosts[key];
-                    delete roomLocked[key];
-                    delete waitingRooms[key];
-                    delete roomPermissions[key];
-                    delete activePresenters[key];
-                    delete roomAiSummaryEnabled[key];
+                if (connections[key] && connections[key].length === 0) {
+                    teardownRoom(key, "The host has left and closed the waiting room.");
                 }
             }
 
-            // Remove from waiting rooms if disconnected
-            for (let r in waitingRooms) {
+            // Remove from waiting rooms if disconnected and notify host of updated list
+            for (const r in waitingRooms) {
                 if (waitingRooms[r]) {
+                    const prevLen = waitingRooms[r].length;
                     waitingRooms[r] = waitingRooms[r].filter(u => u.socketId !== socket.id);
+                    if (waitingRooms[r].length !== prevLen && roomHosts[r]) {
+                        io.to(roomHosts[r]).emit("waiting-users-list", waitingRooms[r]);
+                    }
                 }
             }
         });

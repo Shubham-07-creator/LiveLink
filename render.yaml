@@ -12,6 +12,8 @@ services:
         value: production
       - key: PORT
         value: 10000
+      - key: CLIENT_URLS
+        value: https://livelink-frontend.onrender.com
 
   # 2. LiveLink Frontend React Application (Static Site)
   - type: static
@@ -26,7 +28,7 @@ services:
         destination: /index.html
     envVars:
       - key: REACT_APP_BACKEND_URL
-        value: https://livelink-backend.onrender.com
+        value: https://livelink-backend-po12.onrender.com
 
   # 2. Aether Zero-Cost AI & Artifacts Studio (Next.js)
   - type: web

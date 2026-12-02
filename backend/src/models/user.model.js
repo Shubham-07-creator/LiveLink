@@ -22,6 +22,7 @@ const userSchema = new Schema(
             cameraOff: { type: Boolean, default: false },
             chimesEnabled: { type: Boolean, default: true },
             captionsEnabled: { type: Boolean, default: false },
+            lowBandwidth: { type: Boolean, default: false },
             theme: { type: String, default: "system" }
         },
         tokenVersion: { type: Number, default: 0 },

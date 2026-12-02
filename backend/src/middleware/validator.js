@@ -77,9 +77,23 @@ export const verifyEmailSchema = z.object({
 export const preferencesSchema = z.object({
     micMuted: z.boolean().optional(),
     cameraOff: z.boolean().optional(),
+    camOff: z.boolean().optional(),
     chimesEnabled: z.boolean().optional(),
+    soundChimes: z.boolean().optional(),
     captionsEnabled: z.boolean().optional(),
+    lowBandwidth: z.boolean().optional(),
     theme: z.enum(["light", "dark", "system"]).optional()
+}).transform((data) => {
+    const normalized = { ...data };
+    if (normalized.camOff !== undefined && normalized.cameraOff === undefined) {
+        normalized.cameraOff = normalized.camOff;
+    }
+    if (normalized.soundChimes !== undefined && normalized.chimesEnabled === undefined) {
+        normalized.chimesEnabled = normalized.soundChimes;
+    }
+    delete normalized.camOff;
+    delete normalized.soundChimes;
+    return normalized;
 });
 
 export const scheduleMeetingSchema = z.object({
@@ -93,5 +107,13 @@ export const scheduleMeetingSchema = z.object({
 export const feedbackSchema = z.object({
     meetingCode: z.string().trim().min(1, "Meeting code is required"),
     rating: z.number().int().min(1).max(5),
-    feedback: z.string().trim().max(1000).optional()
+    feedback: z.string().trim().max(1000).optional(),
+    comment: z.string().trim().max(1000).optional()
+}).transform((data) => {
+    const normalized = {
+        meetingCode: data.meetingCode,
+        rating: data.rating,
+        feedback: data.feedback ?? data.comment ?? ""
+    };
+    return normalized;
 });
