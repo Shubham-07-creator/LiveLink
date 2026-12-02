@@ -16,10 +16,12 @@ export default function Stage({
   audioEnabled,
   localSpeaking,
   activeSpeakingPeers = {},
+  remoteMediaStates = {},
   peerQualities = {},
   overallQuality = "Good",
   raisedHands = {},
   isLocalHandRaised = false,
+  isHost = false,
   viewMode = "grid", // 'grid' | 'speaker'
   pinnedUser = null,
   spotlightUser = null,
@@ -48,20 +50,33 @@ export default function Stage({
       isHandRaised: Boolean(isLocalHandRaised),
       quality: overallQuality
     },
-    ...filteredRemoteVideos.map((r) => ({
-      socketId: r.socketId,
-      stream: r.stream,
-      name: r.name || "Participant",
-      avatar: r.avatar,
-      isLocal: false,
-      isHost: Boolean(hostSocketId && r.socketId === hostSocketId),
-      isVideoOff: !r.videoEnabled,
-      isMuted: false,
-      isSpeaking: Boolean(activeSpeakingPeers[r.socketId]),
-      isHandRaised: Boolean(raisedHands[r.socketId]),
-      quality: peerQualities[r.socketId]?.quality || overallQuality
-    }))
+    ...filteredRemoteVideos.map((r) => {
+      const mState = remoteMediaStates?.[r.socketId];
+      const hasVideoTrack = Boolean(r.stream?.getVideoTracks?.()?.length);
+      return {
+        socketId: r.socketId,
+        stream: r.stream,
+        name: r.name || "Participant",
+        avatar: r.avatar,
+        isLocal: false,
+        isHost: Boolean(hostSocketId && r.socketId === hostSocketId),
+        isVideoOff: (mState && hasVideoTrack) ? !mState.videoEnabled : !r.videoEnabled,
+        isMuted: mState ? !mState.audioEnabled : false,
+        isSpeaking: Boolean(activeSpeakingPeers[r.socketId]),
+        isHandRaised: Boolean(raisedHands[r.socketId]),
+        quality: peerQualities[r.socketId]?.quality || overallQuality
+      };
+    })
   ];
+
+  const getRealId = (part) => (part?.isLocal ? localSocketId : part?.socketId);
+  const isParticipantSpotlighted = (part) =>
+    Boolean(spotlightUser && getRealId(part) && spotlightUser === getRealId(part));
+  const toggleSpotlightFor = (part) => {
+    const targetId = getRealId(part);
+    if (!targetId) return;
+    onSpotlightUser?.(spotlightUser === targetId ? null : targetId);
+  };
 
   // Check if a remote participant is currently sharing their screen
   const remoteScreenParticipant = participants.find((p) => {
@@ -80,7 +95,7 @@ export default function Stage({
   if (pinnedUser) {
     heroParticipant = participants.find((p) => p.socketId === pinnedUser);
   } else if (spotlightUser) {
-    heroParticipant = participants.find((p) => p.socketId === spotlightUser);
+    heroParticipant = participants.find((p) => isParticipantSpotlighted(p));
   } else if (remoteScreenParticipant) {
     heroParticipant = remoteScreenParticipant;
   } else {
@@ -90,7 +105,7 @@ export default function Stage({
       participants[0];
   }
 
-  const isHeroLayout = (viewMode === "speaker" || Boolean(remoteScreenParticipant)) && heroParticipant;
+  const isHeroLayout = (viewMode === "speaker" || Boolean(remoteScreenParticipant) || Boolean(spotlightUser)) && heroParticipant;
   const thumbnailParticipants = participants.filter((p) => p.socketId !== heroParticipant?.socketId);
 
   // Dynamic grid layout for up to 4 participants
@@ -151,11 +166,12 @@ export default function Stage({
                     isMuted={part.isMuted}
                     isSpeaking={part.isSpeaking}
                     isPinned={pinnedUser === part.socketId}
-                    isSpotlighted={spotlightUser === part.socketId}
+                    isSpotlighted={isParticipantSpotlighted(part)}
                     isHandRaised={part.isHandRaised}
+                    showSpotlight={Boolean(isHost && getRealId(part))}
                     networkQuality={part.quality}
                     onPin={() => onPinUser?.(pinnedUser === part.socketId ? null : part.socketId)}
-                    onSpotlight={() => onSpotlightUser?.(part.socketId)}
+                    onSpotlight={() => toggleSpotlightFor(part)}
                   />
                 </Box>
               ))}
@@ -176,12 +192,13 @@ export default function Stage({
               isMuted={heroParticipant.isMuted}
               isSpeaking={heroParticipant.isSpeaking}
               isPinned={pinnedUser === heroParticipant.socketId}
-              isSpotlighted={spotlightUser === heroParticipant.socketId}
+              isSpotlighted={isParticipantSpotlighted(heroParticipant)}
               isHandRaised={heroParticipant.isHandRaised}
               isScreenShare={heroParticipant === remoteScreenParticipant}
+              showSpotlight={Boolean(isHost && getRealId(heroParticipant))}
               networkQuality={heroParticipant.quality}
               onPin={() => onPinUser?.(pinnedUser === heroParticipant.socketId ? null : heroParticipant.socketId)}
-              onSpotlight={() => onSpotlightUser?.(heroParticipant.socketId)}
+              onSpotlight={() => toggleSpotlightFor(heroParticipant)}
             />
           </Box>
           {thumbnailParticipants.length > 0 && (
@@ -198,11 +215,12 @@ export default function Stage({
                     isMuted={part.isMuted}
                     isSpeaking={part.isSpeaking}
                     isPinned={pinnedUser === part.socketId}
-                    isSpotlighted={spotlightUser === part.socketId}
+                    isSpotlighted={isParticipantSpotlighted(part)}
                     isHandRaised={part.isHandRaised}
+                    showSpotlight={Boolean(isHost && getRealId(part))}
                     networkQuality={part.quality}
                     onPin={() => onPinUser?.(pinnedUser === part.socketId ? null : part.socketId)}
-                    onSpotlight={() => onSpotlightUser?.(part.socketId)}
+                    onSpotlight={() => toggleSpotlightFor(part)}
                   />
                 </Box>
               ))}
@@ -247,12 +265,13 @@ export default function Stage({
                   isMuted={part.isMuted}
                   isSpeaking={part.isSpeaking}
                   isPinned={pinnedUser === part.socketId}
-                  isSpotlighted={spotlightUser === part.socketId}
+                  isSpotlighted={isParticipantSpotlighted(part)}
                   isHandRaised={part.isHandRaised}
                   isScreenShare={Boolean(activePresenterId && part.socketId === activePresenterId)}
+                  showSpotlight={Boolean(isHost && getRealId(part))}
                   networkQuality={part.quality}
                   onPin={() => onPinUser?.(pinnedUser === part.socketId ? null : part.socketId)}
-                  onSpotlight={() => onSpotlightUser?.(part.socketId)}
+                  onSpotlight={() => toggleSpotlightFor(part)}
                 />
               </Box>
             );

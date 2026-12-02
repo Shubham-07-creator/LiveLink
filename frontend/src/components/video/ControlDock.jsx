@@ -35,6 +35,7 @@ export default function ControlDock({
   viewMode,
   captionsActive,
   unreadMessages = 0,
+  waitingCount = 0,
   onToggleAudio,
   onToggleVideo,
   onToggleScreenShare,
@@ -115,10 +116,12 @@ export default function ControlDock({
         border: isMobile ? "none" : `1px solid ${callTokens.dockBorder}`,
         borderTop: isMobile ? `1px solid ${callTokens.dockBorder}` : undefined,
         opacity: isVisible ? 1 : 0,
-        pointerEvents: isVisible ? "auto" : "none",
+        pointerEvents: "auto",
+        "&:hover, &:focus-within": { opacity: 1 },
         transition: `opacity ${tokens.motion.micro}`,
         zIndex: 30
       }}
+      onMouseEnter={() => { setIsVisible(true); onActivity?.(true); }}
     >
       {/* Mic toggle */}
       <Tooltip title={audioEnabled ? "Turn off mic (M)" : "Turn on mic (M)"}>
@@ -245,15 +248,23 @@ export default function ControlDock({
             </Tooltip>
           )}
 
-          <Tooltip title="People">
-            <IconButton
-              size="normal"
-              shape="round"
-              onClick={onTogglePeople}
-              sx={{ bgcolor: callTokens.dockIconNormal, color: "#ffffff", "&:hover": { bgcolor: callTokens.dockIconHover } }}
+          <Tooltip title={waitingCount > 0 ? `People (${waitingCount} waiting)` : "People"}>
+            <Badge
+              badgeContent={waitingCount}
+              color="warning"
+              invisible={waitingCount === 0}
+              sx={{ "& .MuiBadge-badge": { right: 4, top: 4 } }}
             >
-              <GroupsOutlinedIcon sx={{ fontSize: 22 }} />
-            </IconButton>
+              <IconButton
+                size="normal"
+                shape="round"
+                onClick={onTogglePeople}
+                ariaLabel={waitingCount > 0 ? `People (${waitingCount} waiting)` : "People"}
+                sx={{ bgcolor: callTokens.dockIconNormal, color: "#ffffff", "&:hover": { bgcolor: callTokens.dockIconHover } }}
+              >
+                <GroupsOutlinedIcon sx={{ fontSize: 22 }} />
+              </IconButton>
+            </Badge>
           </Tooltip>
 
           <Tooltip title="Device settings">
@@ -404,9 +415,29 @@ export default function ControlDock({
         }}
       >
         <MenuItem onClick={() => { onTogglePeople?.(); setMoreAnchor(null); }}>
-          <ListItemIcon><GroupsOutlinedIcon sx={{ color: "#ffffff" }} /></ListItemIcon>
-          <ListItemText>People</ListItemText>
+          <ListItemIcon><GroupsOutlinedIcon sx={{ color: waitingCount > 0 ? "#f59e0b" : "#ffffff" }} /></ListItemIcon>
+          <ListItemText>{waitingCount > 0 ? `People (${waitingCount} waiting)` : "People"}</ListItemText>
         </MenuItem>
+        <MenuItem onClick={() => { onToggleScreenShare?.(); setMoreAnchor(null); }}>
+          <ListItemIcon>
+            {isScreenSharing ? <StopScreenShareOutlinedIcon sx={{ color: "#3b82f6" }} /> : <ScreenShareOutlinedIcon sx={{ color: "#ffffff" }} />}
+          </ListItemIcon>
+          <ListItemText>{isScreenSharing ? "Stop sharing screen" : "Share screen"}</ListItemText>
+        </MenuItem>
+        {isHost && onToggleRecording && (
+          <MenuItem onClick={() => { onToggleRecording(); setMoreAnchor(null); }}>
+            <ListItemIcon>
+              {isRecording ? <StopOutlinedIcon sx={{ color: "#ef4444" }} /> : <FiberManualRecordIcon sx={{ color: "#ef4444" }} />}
+            </ListItemIcon>
+            <ListItemText>{isRecording ? "Stop recording" : "Record meeting"}</ListItemText>
+          </MenuItem>
+        )}
+        {onSendReaction && (
+          <MenuItem onClick={(e) => { const anchor = moreAnchor; setMoreAnchor(null); setReactionAnchor(anchor || e.currentTarget); }}>
+            <ListItemIcon><AddReactionOutlinedIcon sx={{ color: "#ffffff" }} /></ListItemIcon>
+            <ListItemText>Send reaction</ListItemText>
+          </MenuItem>
+        )}
         <MenuItem onClick={() => { onToggleHand(); setMoreAnchor(null); }}>
           <ListItemIcon><PanToolOutlinedIcon sx={{ color: isHandRaised ? "#f59e0b" : "#ffffff" }} /></ListItemIcon>
           <ListItemText>{isHandRaised ? "Lower hand" : "Raise hand"}</ListItemText>

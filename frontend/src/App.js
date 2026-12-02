@@ -57,6 +57,8 @@ function App() {
                 <Routes>
                   <Route path='/' element={<LandingPage />} />
                   <Route path='/auth' element={<Authentication />} />
+                  <Route path='/verify-email/:token' element={<Authentication />} />
+                  <Route path='/reset-password/:token' element={<Authentication />} />
                   <Route path='/home' element={<HomeComponent />} />
                   <Route path='/history' element={<History />} />
                   <Route path='/profile' element={<ProfilePage />} />

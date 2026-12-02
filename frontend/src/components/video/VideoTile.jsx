@@ -3,6 +3,8 @@ import { Box, Typography, IconButton, Tooltip, Avatar } from "@mui/material";
 import MicOffOutlinedIcon from "@mui/icons-material/MicOffOutlined";
 import PushPinOutlinedIcon from "@mui/icons-material/PushPinOutlined";
 import PushPinIcon from "@mui/icons-material/PushPin";
+import StarOutlineOutlinedIcon from "@mui/icons-material/StarOutlineOutlined";
+import StarIcon from "@mui/icons-material/Star";
 import PictureInPictureAltOutlinedIcon from "@mui/icons-material/PictureInPictureAltOutlined";
 import PanToolOutlinedIcon from "@mui/icons-material/PanToolOutlined";
 import SignalCellularAltOutlinedIcon from "@mui/icons-material/SignalCellularAltOutlined";
@@ -22,6 +24,7 @@ export default function VideoTile({
   isSpotlighted,
   isHandRaised,
   isScreenShare = false,
+  showSpotlight = false,
   networkQuality = "Good",
   onPin,
   onSpotlight
@@ -225,6 +228,24 @@ export default function VideoTile({
           </Tooltip>
         )}
 
+        {onSpotlight && showSpotlight && (
+          <Tooltip title={isSpotlighted ? "Remove spotlight" : "Spotlight for everyone"}>
+            <IconButton
+              size="small"
+              onClick={onSpotlight}
+              sx={{
+                bgcolor: "rgba(15, 23, 42, 0.75)",
+                color: isSpotlighted ? "#f59e0b" : "#ffffff",
+                backdropFilter: "blur(4px)",
+                "&:hover": { bgcolor: "rgba(15, 23, 42, 0.95)" }
+              }}
+              aria-label={isSpotlighted ? "Remove spotlight" : "Spotlight participant"}
+            >
+              {isSpotlighted ? <StarIcon fontSize="small" /> : <StarOutlineOutlinedIcon fontSize="small" />}
+            </IconButton>
+          </Tooltip>
+        )}
+
         {document.pictureInPictureEnabled && !isVideoOff && (
           <Tooltip title="Picture in picture">
             <IconButton
@@ -306,7 +327,11 @@ export default function VideoTile({
           </Box>
         )}
         {isMuted && (
-          <MicOffOutlinedIcon sx={{ color: callTokens.offState, fontSize: 16 }} />
+          <MicOffOutlinedIcon
+            data-testid="tile-muted-icon"
+            aria-label={`${name} is muted`}
+            sx={{ color: callTokens.offState, fontSize: 16 }}
+          />
         )}
       </Box>
     </Box>

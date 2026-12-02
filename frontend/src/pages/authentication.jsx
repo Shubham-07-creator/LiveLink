@@ -98,14 +98,18 @@ export default function Authentication() {
     });
   };
 
-  // Auto verify email or prefill reset token from URL
+  // Auto verify email or prefill reset token from URL (supports both query params and path params)
   useEffect(() => {
     const queryParams = new URLSearchParams(window.location.search);
-    const verifyToken = queryParams.get("verify_token") || queryParams.get("token");
-    const resetParam = queryParams.get("reset_token");
+    const pathname = window.location.pathname;
+    const verifyPathMatch = pathname.match(/^\/verify-email\/([^/]+)/);
+    const resetPathMatch = pathname.match(/^\/reset-password\/([^/]+)/);
 
-    if (verifyToken && (window.location.pathname.includes("verify") || queryParams.get("action") === "verify")) {
-      axios.post(`${server}/api/v1/users/verify_email`, { token: verifyToken })
+    const verifyToken = verifyPathMatch?.[1] || queryParams.get("verify_token") || queryParams.get("token");
+    const resetParam = resetPathMatch?.[1] || queryParams.get("reset_token");
+
+    if (verifyToken && (Boolean(verifyPathMatch) || pathname.includes("verify") || queryParams.get("action") === "verify")) {
+      axios.post(`${server}/api/v1/users/verify_email`, { token: decodeURIComponent(verifyToken) })
         .then((res) => {
           setSuccess(res.data.message || "Email verified successfully! You are now a verified member.");
         })
@@ -115,15 +119,16 @@ export default function Authentication() {
     }
 
     if (resetParam) {
-      setResetToken(resetParam);
+      setResetToken(decodeURIComponent(resetParam));
       setResetStep(2);
       setForgotModalOpen(true);
     }
   }, []);
 
-  // Initialize Google Identity Services
+  // Initialize Google Identity Services (poll until async GSI script loads + responsive button width)
   useEffect(() => {
     const googleClientId = process.env.REACT_APP_GOOGLE_CLIENT_ID || "968910378805-07msgdo5roiq6ko7em1mk8g2371ebq6r.apps.googleusercontent.com";
+    let rendered = false;
 
     const handleGoogleCallback = async (response) => {
       if (response && response.credential) {
@@ -140,7 +145,8 @@ export default function Authentication() {
     };
 
     const initGsi = () => {
-      if (window.google && window.google.accounts && window.google.accounts.id) {
+      if (rendered) return true;
+      if (window.google?.accounts?.id) {
         try {
           window.google.accounts.id.initialize({
             client_id: googleClientId,
@@ -151,23 +157,33 @@ export default function Authentication() {
           const btnEl = document.getElementById("google-login-btn");
           if (btnEl) {
             btnEl.innerHTML = "";
+            const btnWidth = String(Math.min(360, Math.max(220, (btnEl.clientWidth || window.innerWidth - 64))));
             window.google.accounts.id.renderButton(btnEl, {
               theme: isDark ? "filled_black" : "outline",
               size: "large",
-              width: "360",
+              width: btnWidth,
               text: "continue_with",
               shape: "rectangular"
             });
+            rendered = true;
+            return true;
           }
         } catch (e) {
           console.warn("GSI initialization error:", e);
         }
       }
+      return false;
     };
 
-    initGsi();
-    const timer = setTimeout(initGsi, 500);
-    return () => clearTimeout(timer);
+    if (initGsi()) return undefined;
+    let attempts = 0;
+    const interval = setInterval(() => {
+      attempts += 1;
+      if (initGsi() || attempts >= 35) {
+        clearInterval(interval);
+      }
+    }, 300);
+    return () => clearInterval(interval);
   }, [tab, handleGoogleAuth, isDark]);
 
   // Submit Sign In

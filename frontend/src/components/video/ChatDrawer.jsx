@@ -118,8 +118,9 @@ export default function ChatDrawer({
           messages.map((m, idx) => {
             const isMe = m.socketId === currentUserId;
             const isImg = m.data?.startsWith?.("data:image/");
-            const timeStr = m.timestamp
-              ? new Date(m.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+            const msgTime = m.timestamp || m.time;
+            const timeStr = msgTime
+              ? new Date(msgTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
               : "";
 
             return (

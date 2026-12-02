@@ -18,11 +18,11 @@ const getVideoConstraints = (cameraId) => ({
     facingMode: "user"
 });
 
-export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScreenShareEnded } = {}) {
+export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScreenShareEnded, isInMeeting = false, initialMuted = false, initialCamOff = false } = {}) {
     const [localStream, setLocalStream] = useState(null);
     const [screenStream, setScreenStream] = useState(null);
-    const [videoEnabled, setVideoEnabled] = useState(true);
-    const [audioEnabled, setAudioEnabled] = useState(true);
+    const [videoEnabled, setVideoEnabled] = useState(!initialCamOff);
+    const [audioEnabled, setAudioEnabled] = useState(!initialMuted);
     const [isScreenSharing, setIsScreenSharing] = useState(false);
     const [permissionDenied, setPermissionDenied] = useState(false);
     const [videoDevices, setVideoDevices] = useState([]);
@@ -39,6 +39,13 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     const animFrameRef = useRef(null);
     const localStreamRef = useRef(null);
     const screenStreamRef = useRef(null);
+    const mountedRef = useRef(true);
+    const initRequestIdRef = useRef(0);
+    const isInMeetingRef = useRef(isInMeeting);
+    isInMeetingRef.current = isInMeeting;
+    const lastVolumeEmitRef = useRef({ vol: 0, time: 0, mutedHint: false, speaking: false });
+    const initialPrefsRef = useRef({ initialMuted, initialCamOff });
+    initialPrefsRef.current = { initialMuted, initialCamOff };
 
     const loadDevices = useCallback(async () => {
         try {
@@ -52,6 +59,7 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
 
     const stopAudioVisualizer = useCallback(() => {
         if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
         if (audioContextRef.current) {
             try { audioContextRef.current.close(); } catch (e) {}
             audioContextRef.current = null;
@@ -74,54 +82,112 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
             source.connect(analyser);
             analyserRef.current = analyser;
             const dataArray = new Uint8Array(analyser.frequencyBinCount);
-            const check = () => {
+            const check = (now) => {
                 if (!analyserRef.current) return;
-                analyserRef.current.getByteFrequencyData(dataArray);
-                let sum = 0;
-                for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-                const vol = Math.min(100, Math.round((sum / dataArray.length) * 2.2));
-                setAudioVolume(vol);
-                const isMuted = !stream.getAudioTracks()[0]?.enabled;
-                onSpeakingStateChange?.(!isMuted && vol > 15);
-                setShowMutedHint(isMuted && vol > 25);
+                // Throttle sampling to ~10Hz (100ms) instead of 60Hz root re-renders
+                if (now - lastVolumeEmitRef.current.time >= 100) {
+                    lastVolumeEmitRef.current.time = now;
+                    analyserRef.current.getByteFrequencyData(dataArray);
+                    let sum = 0;
+                    for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+                    const vol = Math.min(100, Math.round((sum / dataArray.length) * 2.2));
+                    const isMuted = !stream.getAudioTracks()[0]?.enabled;
+                    const speaking = !isMuted && vol > 15;
+                    const mutedHint = isMuted && vol > 25;
+
+                    // Update volume bar state only in Lobby when volume meaningfully changed
+                    if (!isInMeetingRef.current && Math.abs(vol - lastVolumeEmitRef.current.vol) >= 5) {
+                        lastVolumeEmitRef.current.vol = vol;
+                        setAudioVolume(vol);
+                    }
+                    if (speaking !== lastVolumeEmitRef.current.speaking) {
+                        lastVolumeEmitRef.current.speaking = speaking;
+                        onSpeakingStateChange?.(speaking);
+                    }
+                    if (mutedHint !== lastVolumeEmitRef.current.mutedHint) {
+                        lastVolumeEmitRef.current.mutedHint = mutedHint;
+                        setShowMutedHint(mutedHint);
+                    }
+                }
                 animFrameRef.current = requestAnimationFrame(check);
             };
             animFrameRef.current = requestAnimationFrame(check);
         } catch (e) {}
     }, [stopAudioVisualizer, onSpeakingStateChange]);
 
+    const applyStreamPrefsAndSync = useCallback((stream) => {
+        const { initialMuted: muteAudio, initialCamOff: disableCam } = initialPrefsRef.current;
+        const vTracks = stream.getVideoTracks();
+        const aTracks = stream.getAudioTracks();
+        if (disableCam) vTracks.forEach(t => { t.enabled = false; });
+        if (muteAudio) aTracks.forEach(t => { t.enabled = false; });
+        setVideoEnabled(vTracks.length > 0 && vTracks.some(t => t.enabled));
+        setAudioEnabled(aTracks.length > 0 && aTracks.some(t => t.enabled));
+    }, []);
+
     const initMedia = useCallback(async () => {
+        const requestId = ++initRequestIdRef.current;
         try {
             const stream = await navigator.mediaDevices.getUserMedia({
                 video: getVideoConstraints(selectedCamera),
                 audio: selectedMicrophone ? { deviceId: { exact: selectedMicrophone }, ...AUDIO_CONSTRAINTS } : AUDIO_CONSTRAINTS
             });
+            if (!mountedRef.current || requestId !== initRequestIdRef.current) {
+                stream.getTracks().forEach(t => t.stop());
+                return;
+            }
             localStreamRef.current = stream;
+            applyStreamPrefsAndSync(stream);
             setLocalStream(stream);
             setPermissionDenied(false);
             startAudioVisualizer(stream);
             await loadDevices();
         } catch (err) {
+            if (!mountedRef.current || requestId !== initRequestIdRef.current) return;
             if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
                 setPermissionDenied(true);
+                setVideoEnabled(false);
+                setAudioEnabled(false);
             } else {
+                let fallbackStream = null;
                 try {
                     const vid = await navigator.mediaDevices.getUserMedia({ video: true });
-                    localStreamRef.current = vid;
-                    setLocalStream(vid);
+                    if (!mountedRef.current || requestId !== initRequestIdRef.current) { vid.getTracks().forEach(t => t.stop()); return; }
+                    fallbackStream = vid;
                 } catch (e) {}
                 try {
                     const aud = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
-                    if (localStreamRef.current) aud.getAudioTracks().forEach(t => localStreamRef.current.addTrack(t));
-                    else { localStreamRef.current = aud; setLocalStream(aud); }
-                    startAudioVisualizer(aud);
+                    if (!mountedRef.current || requestId !== initRequestIdRef.current) {
+                        aud.getTracks().forEach(t => t.stop());
+                        fallbackStream?.getTracks().forEach(t => t.stop());
+                        return;
+                    }
+                    if (fallbackStream) {
+                        aud.getAudioTracks().forEach(t => fallbackStream.addTrack(t));
+                    } else {
+                        fallbackStream = aud;
+                    }
                 } catch (e) {}
+                if (fallbackStream) {
+                    localStreamRef.current = fallbackStream;
+                    applyStreamPrefsAndSync(fallbackStream);
+                    setLocalStream(fallbackStream);
+                    if (fallbackStream.getAudioTracks().length) {
+                        startAudioVisualizer(fallbackStream);
+                    }
+                } else {
+                    setVideoEnabled(false);
+                    setAudioEnabled(false);
+                }
             }
             await loadDevices();
         }
-    }, [selectedCamera, selectedMicrophone, loadDevices, startAudioVisualizer]);
+    }, [selectedCamera, selectedMicrophone, loadDevices, startAudioVisualizer, applyStreamPrefsAndSync]);
 
     const joinWithoutMedia = useCallback(() => {
+        if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+        }
         const tracks = [createBlackVideoTrack(), createSilenceTrack()].filter(Boolean);
         const synthStream = new MediaStream(tracks);
         localStreamRef.current = synthStream;
@@ -182,12 +248,14 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     }, []);
 
     const stopScreenShare = useCallback(() => {
-        if (screenStreamRef.current) {
-            screenStreamRef.current.getTracks().forEach(t => {
-                try { t.stop(); } catch(e){}
-            });
-            screenStreamRef.current = null;
-        }
+        if (!screenStreamRef.current) return;
+        screenStreamRef.current.getTracks().forEach(t => {
+            try {
+                t.onended = null;
+                t.stop();
+            } catch (e) {}
+        });
+        screenStreamRef.current = null;
         setScreenStream(null);
         setIsScreenSharing(false);
 
@@ -252,22 +320,31 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
         }
     }, [onTrackReplaced, stopScreenShare]);
 
+    const stopAllMedia = useCallback(() => {
+        stopAudioVisualizer();
+        localStreamRef.current?.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+        if (screenStreamRef.current) {
+            screenStreamRef.current.getTracks().forEach(t => {
+                try { t.onended = null; t.stop(); } catch (e) {}
+            });
+            screenStreamRef.current = null;
+        }
+    }, [stopAudioVisualizer]);
+
     useEffect(() => {
+        mountedRef.current = true;
         navigator.mediaDevices?.addEventListener?.('devicechange', loadDevices);
         return () => {
+            mountedRef.current = false;
             navigator.mediaDevices?.removeEventListener?.('devicechange', loadDevices);
-            stopAudioVisualizer();
-            localStreamRef.current?.getTracks().forEach(t => t.stop());
-            if (screenStreamRef.current) {
-                screenStreamRef.current.getTracks().forEach(t => t.stop());
-            }
+            stopAllMedia();
         };
-    }, [loadDevices, stopAudioVisualizer]);
+    }, [loadDevices, stopAllMedia]);
 
     return {
         localStream, screenStream, videoEnabled, audioEnabled, isScreenSharing, permissionDenied,
         videoDevices, audioInputDevices, audioOutputDevices, selectedCamera, selectedMicrophone, selectedSpeaker,
-        audioVolume, showMutedHint, initMedia, joinWithoutMedia, loadDevices, switchCamera, switchMicrophone, switchSpeaker,
-        toggleVideo, toggleAudio, startScreenShare, stopScreenShare, stopAudioVisualizer
+        audioVolume, showMutedHint, setShowMutedHint, initMedia, joinWithoutMedia, loadDevices, switchCamera, switchMicrophone, switchSpeaker,
+        toggleVideo, toggleAudio, startScreenShare, stopScreenShare, stopAudioVisualizer, stopAllMedia
     };
 }

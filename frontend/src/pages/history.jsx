@@ -2,6 +2,7 @@ import React, { useContext, useEffect, useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { AuthContext } from "../contexts/AuthContext";
 import { useThemeMode } from "../contexts/ThemeContext";
+import withAuth from "../utils/withAuth";
 import Navbar from "../components/Navbar";
 import Footer from "../components/Footer";
 import {
@@ -32,7 +33,7 @@ import AccessTimeOutlinedIcon from "@mui/icons-material/AccessTimeOutlined";
 import GroupsOutlinedIcon from "@mui/icons-material/GroupsOutlined";
 import VideoCallOutlinedIcon from "@mui/icons-material/VideoCallOutlined";
 
-export default function History() {
+function History() {
   const { getHistoryOfUser, deleteHistory } = useContext(AuthContext);
   const themeContext = useThemeMode();
   const tokens = themeContext?.tokens || {};
@@ -342,3 +343,5 @@ export default function History() {
     </Box>
   );
 }
+
+export default withAuth(History);

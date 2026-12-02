@@ -120,8 +120,10 @@ function ProfilePage() {
             setAvatar(profileData.avatar || AVATAR_PRESETS[0]);
             if (profileData.preferences) {
               if (typeof profileData.preferences.micMuted === "boolean") setPrefMicMuted(profileData.preferences.micMuted);
-              if (typeof profileData.preferences.camOff === "boolean") setPrefCamOff(profileData.preferences.camOff);
-              if (typeof profileData.preferences.soundChimes === "boolean") setPrefChimes(profileData.preferences.soundChimes);
+              const camPref = profileData.preferences.cameraOff ?? profileData.preferences.camOff;
+              if (typeof camPref === "boolean") setPrefCamOff(camPref);
+              const chimePref = profileData.preferences.chimesEnabled ?? profileData.preferences.soundChimes;
+              if (typeof chimePref === "boolean") setPrefChimes(chimePref);
               if (typeof profileData.preferences.lowBandwidth === "boolean") setPrefLowBw(profileData.preferences.lowBandwidth);
             }
           }
@@ -187,8 +189,8 @@ function ProfilePage() {
       await updateUserProfile({ name, phone, avatar });
       await updatePreferences({
         micMuted: prefMicMuted,
-        camOff: prefCamOff,
-        soundChimes: prefChimes,
+        cameraOff: prefCamOff,
+        chimesEnabled: prefChimes,
         lowBandwidth: prefLowBw,
         theme: preference || mode
       });

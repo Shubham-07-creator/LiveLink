@@ -9,19 +9,30 @@ export const ROOM_CODE_REGEX = /^(p-)?[2-9a-km-z]{4}-[2-9a-km-z]{4}-[2-9a-km-z]{
 export const STANDARD_ROOM_CODE_REGEX = /^[2-9a-km-z]{4}-[2-9a-km-z]{4}-[2-9a-km-z]{4}$/i;
 export const PRIVATE_ROOM_CODE_REGEX = /^p-[2-9a-km-z]{4}-[2-9a-km-z]{4}-[2-9a-km-z]{4}$/i;
 
+export const normalizeRoomInput = (code) => {
+    if (!code || typeof code !== 'string') return '';
+    return code
+        .trim()
+        .replace(/^https?:\/\/[^/]+\//i, '')
+        .replace(/^(?:localhost(?::\d+)?|[\w.-]+\.[a-z]{2,}(?::\d+)?)\//i, '')
+        .split(/[?#]/)[0]
+        .replace(/^\/+|\/+$/g, '')
+        .toLowerCase();
+};
+
 /**
  * Validates whether a given room code strictly follows the required format:
  * xxxx-xxxx-xxxx (standard) or p-xxxx-xxxx-xxxx (private)
  */
 export const isValidRoomCode = (code) => {
-    if (!code || typeof code !== 'string') return false;
-    const clean = code.trim().toLowerCase().replace(/^https?:\/\/[^/]+\//, '');
+    const clean = normalizeRoomInput(code);
+    if (!clean) return false;
     return ROOM_CODE_REGEX.test(clean);
 };
 
 export const isPrivateRoomCode = (code) => {
-    if (!code || typeof code !== 'string') return false;
-    const clean = code.trim().toLowerCase().replace(/^https?:\/\/[^/]+\//, '');
+    const clean = normalizeRoomInput(code);
+    if (!clean) return false;
     return PRIVATE_ROOM_CODE_REGEX.test(clean);
 };
 

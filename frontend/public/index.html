@@ -19,13 +19,21 @@
     <link rel="preconnect" href="https://livelink-backend-po12.onrender.com" crossorigin />
     <link rel="dns-prefetch" href="https://accounts.google.com" />
 
-    <!-- Google Fonts: Plus Jakarta Sans & Inter for World-Class Typography -->
+    <!-- Google Fonts: Non-render-blocking load for instant startup even on offline/firewalled networks -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
+      id="livelink-fonts"
       href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&family=Inter:wght@400;500;600;700&display=swap"
       rel="stylesheet"
+      media="print"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&family=Inter:wght@400;500;600;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
     <title>LiveLink — Simple, Fast &amp; Secure Video Meetings</title>
     <!-- Google Identity Services for Official Google Sign In -->
     <script src="https://accounts.google.com/gsi/client" async defer></script>

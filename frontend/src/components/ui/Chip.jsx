@@ -14,6 +14,8 @@ export default function AppChip({
   onDelete,
   icon,
   active = false,
+  selected = false,
+  variant,
   disabled = false,
   sx = {},
   ...props
@@ -30,6 +32,8 @@ export default function AppChip({
   const textMuted = c?.textMuted || (isDark ? "#94a3b8" : "#64748b");
   const danger = c?.danger || "#dc2626";
 
+  const isActive = Boolean(active || selected);
+
   return (
     <Chip
       label={label}
@@ -44,13 +48,13 @@ export default function AppChip({
         fontWeight: 600,
         height: "32px",
         padding: "0 4px",
-        backgroundColor: active ? (c?.primarySoftBg || "#eff6ff") : surface,
-        color: active ? primary : textHeading,
-        border: `1px solid ${active ? (c?.primarySoftBorder || "#bfdbfe") : border}`,
+        backgroundColor: isActive ? (c?.primarySoftBg || "#eff6ff") : surface,
+        color: isActive ? primary : textHeading,
+        border: `1px solid ${isActive ? (c?.primarySoftBorder || "#bfdbfe") : border}`,
         transition: `all ${tokens?.motion?.micro || "150ms ease"}`,
         "&:hover": {
-          backgroundColor: active ? (c?.primarySoftBg || "#eff6ff") : isDark ? "rgba(255, 255, 255, 0.06)" : "#f1f5f9",
-          borderColor: active ? primary : border
+          backgroundColor: isActive ? (c?.primarySoftBg || "#eff6ff") : isDark ? "rgba(255, 255, 255, 0.06)" : "#f1f5f9",
+          borderColor: isActive ? primary : border
         },
         "& .MuiChip-deleteIcon": {
           color: textMuted,
@@ -60,7 +64,7 @@ export default function AppChip({
           }
         },
         "& .MuiChip-icon": {
-          color: active ? primary : textMuted,
+          color: isActive ? primary : textMuted,
           fontSize: "18px"
         },
         ...sx

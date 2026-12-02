@@ -1,12 +1,12 @@
-import React, { useState, useEffect, useRef, useContext, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useRef, useContext, useCallback, useMemo } from 'react';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import axios from 'axios';
 import io from 'socket.io-client';
 import { Box, Typography, useMediaQuery } from '@mui/material';
 
 import server from '../environment';
 import tokens from '../tokens';
-import { AuthContext } from '../contexts/AuthContext';
+import { AuthContext, authClient } from '../contexts/AuthContext';
 import useMedia from '../hooks/useMedia';
 import usePeers from '../hooks/usePeers';
 import useSignaling from '../hooks/useSignaling';
@@ -27,16 +27,27 @@ import ReconnectingBanner from '../components/video/ReconnectingBanner';
 import DeviceSettingsModal from '../components/video/DeviceSettingsModal';
 import WaitingRoomModal from '../components/video/WaitingRoomModal';
 import CaptionsOverlay from '../components/video/CaptionsOverlay';
-import FeedbackModal from '../components/video/FeedbackModal';
 import { Button, Modal, Toast } from '../components/ui';
 import { MeetingRecorder } from '../utils/meetingRecorder';
 import { isValidRoomCode } from '../utils/roomCode';
+import { setSoundChimesEnabled } from '../utils/audioChimes';
 
 export default function VideoMeet() {
     const { url } = useParams();
     const navigate = useNavigate();
+    const location = useLocation();
     const { userData } = useContext(AuthContext);
     const isMobile = useMediaQuery('(max-width:600px)');
+
+    // Read persisted user call preferences (DB preferences override localStorage defaults)
+    const prefMicMuted = userData?.preferences?.micMuted ?? (localStorage.getItem('livelink_pref_mic_muted') === 'true');
+    const prefCamOff = userData?.preferences?.cameraOff ?? (localStorage.getItem('livelink_pref_cam_off') === 'true');
+    const prefChimes = userData?.preferences?.chimesEnabled ?? (localStorage.getItem('livelink_pref_chimes') !== 'false');
+    const prefLowBw = userData?.preferences?.lowBandwidth ?? (localStorage.getItem('livelink_pref_low_bw') === 'true');
+
+    useEffect(() => {
+        setSoundChimesEnabled(prefChimes);
+    }, [prefChimes]);
 
     const [isInMeeting, setIsInMeeting] = useState(false);
     const isLoggedIn = Boolean(localStorage.getItem("token"));
@@ -74,7 +85,6 @@ export default function VideoMeet() {
     const [chatOpen, setChatOpen] = useState(false);
     const [peopleOpen, setPeopleOpen] = useState(false);
     const [settingsOpen, setSettingsOpen] = useState(false);
-    const [feedbackOpen, setFeedbackOpen] = useState(false);
     const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
     const [shortcutsOpen, setShortcutsOpen] = useState(false);
     const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
@@ -89,6 +99,7 @@ export default function VideoMeet() {
     const recorderRef = useRef(new MeetingRecorder());
     const [isRecording, setIsRecording] = useState(false);
     const [captionsActive, setCaptionsActive] = useState(false);
+    const captionsActiveRef = useRef(false);
     const [captionText, setCaptionText] = useState('');
     const [aiSummaryModalOpen, setAiSummaryModalOpen] = useState(false);
     const [aiSummaryText, setAiSummaryText] = useState('');
@@ -96,20 +107,45 @@ export default function VideoMeet() {
     const transcriptHistoryRef = useRef([]);
     const recognitionRef = useRef(null);
     const callStartTimeRef = useRef(null);
+    const autoScreenTriggeredRef = useRef(false);
     const peersRef = useRef(null);
     const signalingRef = useRef(null);
 
     const media = useMedia({
+        isInMeeting,
+        initialMuted: prefMicMuted,
+        initialCamOff: prefCamOff,
         onTrackReplaced: (kind, track, options) => peersRef.current?.replaceTrackOnPeers(kind, track, options),
         onScreenShareEnded: () => signalingRef.current?.stopScreenShareSignal?.()
     });
 
+    const mediaStateSyncRef = useRef({ audioEnabled: media.audioEnabled, videoEnabled: media.videoEnabled });
+    useEffect(() => {
+        mediaStateSyncRef.current = { audioEnabled: media.audioEnabled, videoEnabled: media.videoEnabled };
+    }, [media.audioEnabled, media.videoEnabled]);
+
+    const handleToggleAudio = useCallback(() => {
+        const nextAudio = media.toggleAudio();
+        mediaStateSyncRef.current = { ...mediaStateSyncRef.current, audioEnabled: nextAudio };
+        signalingRef.current?.sendMediaState?.(mediaStateSyncRef.current);
+        return nextAudio;
+    }, [media]);
+
+    const handleToggleVideo = useCallback(() => {
+        const nextVideo = media.toggleVideo();
+        mediaStateSyncRef.current = { ...mediaStateSyncRef.current, videoEnabled: nextVideo };
+        signalingRef.current?.sendMediaState?.(mediaStateSyncRef.current);
+        return nextVideo;
+    }, [media]);
+
     const signaling = useSignaling({
         roomUrl: url,
         userData,
+        isChatOpen: chatOpen,
         onSignalReceived: (senderId, data) => peersRef.current?.handleSignal(senderId, data),
         onUserJoined: (joinedId, clients, namesMap, avatarsMap, roomHost, myId) => {
             const currentMyId = myId || signaling.socketIdRef?.current || signaling.socketId;
+            peersRef.current?.updatePeersMeta?.(namesMap, avatarsMap);
 
             // Strict mesh rule: Never connect to oneself
             clients.forEach(cId => {
@@ -137,21 +173,21 @@ export default function VideoMeet() {
         },
         onUserLeft: (leftId) => peersRef.current?.closePeer(leftId),
         onForceMute: () => {
-            if (media.audioEnabled) media.toggleAudio();
+            if (media.audioEnabled) handleToggleAudio();
             setToast({ open: true, message: "You were muted by the meeting host.", severity: 'warning' });
         },
         onForceVideoOff: ({ requestedBy }) => {
-            if (media.videoEnabled) media.toggleVideo();
+            if (media.videoEnabled) handleToggleVideo();
             setToast({ open: true, message: `Your camera was turned off by ${requestedBy || "the host"}.`, severity: 'warning' });
         },
         onMeetingEndedByHost: ({ hostName, message }) => {
             peersRef.current?.closeAllPeers();
-            media.stopAudioVisualizer();
+            media.stopAllMedia();
             navigate('/', { state: { toast: message || `This meeting was ended for all participants by ${hostName || "the host"}.` } });
         },
         onUserRemoved: (msg) => {
             peersRef.current?.closeAllPeers();
-            media.stopAudioVisualizer();
+            media.stopAllMedia();
             navigate('/', { state: { toast: msg } });
         },
         onRoomFull: (info) => setRoomFullInfo(info)
@@ -167,7 +203,7 @@ export default function VideoMeet() {
     const stats = useStats({ peersRef: peers.peersRef, isCallActive: isInMeeting });
 
     // Handle screen share toggling with atomic single presenter check
-    const handleToggleScreenShare = async () => {
+    const handleToggleScreenShare = useCallback(async () => {
         if (media.isScreenSharing) {
             media.stopScreenShare();
             signaling.stopScreenShareSignal?.();
@@ -205,38 +241,68 @@ export default function VideoMeet() {
                 severity: 'warning'
             });
         }
-    };
+    }, [media, signaling]);
 
     // Client-side real-time voice activity detection (VAD) for active speaker pulse
     const { localSpeaking, speakingPeers } = useVoiceActivity(media.localStream, !media.audioEnabled, peers.remoteVideos);
-    const combinedSpeakingPeers = { ...stats.activeSpeakingPeers, ...speakingPeers };
+    const combinedSpeakingPeers = useMemo(
+        () => ({ ...stats.activeSpeakingPeers, ...speakingPeers }),
+        [stats.activeSpeakingPeers, speakingPeers]
+    );
+
+    const handleToggleHand = useCallback(() => signaling.toggleRaiseHand(displayName), [signaling, displayName]);
+    const handleToggleChat = useCallback(() => {
+        setChatOpen(prev => {
+            if (!prev) signaling.setNewMessagesCount(0);
+            return !prev;
+        });
+    }, [signaling]);
+    const handleTogglePeople = useCallback(() => setPeopleOpen(prev => !prev), []);
+    const handleToggleHelp = useCallback(() => setShortcutsOpen(prev => !prev), []);
+    const handleCloseModals = useCallback(() => {
+        setChatOpen(false);
+        setPeopleOpen(false);
+        setSettingsOpen(false);
+        setLeaveConfirmOpen(false);
+        setShortcutsOpen(false);
+        setDiagnosticsOpen(false);
+    }, []);
 
     useHotkeys({
-        onToggleAudio: media.toggleAudio,
-        onToggleVideo: media.toggleVideo,
+        onToggleAudio: handleToggleAudio,
+        onToggleVideo: handleToggleVideo,
         onToggleScreenShare: handleToggleScreenShare,
-        onToggleHand: () => signaling.toggleRaiseHand(displayName),
-        onToggleChat: () => setChatOpen(prev => !prev),
-        onTogglePeople: () => setPeopleOpen(prev => !prev),
-        onToggleHelp: () => setShortcutsOpen(prev => !prev),
-        onCloseModals: () => {
-            setChatOpen(false); setPeopleOpen(false); setSettingsOpen(false); setLeaveConfirmOpen(false); setShortcutsOpen(false); setDiagnosticsOpen(false);
-        },
+        onToggleHand: handleToggleHand,
+        onToggleChat: handleToggleChat,
+        onTogglePeople: handleTogglePeople,
+        onToggleHelp: handleToggleHelp,
+        onCloseModals: handleCloseModals,
         enabled: isInMeeting
     });
 
     useEffect(() => { if (media.isScreenSharing) setViewMode('speaker'); }, [media.isScreenSharing]);
 
+    // Auto-trigger screen share if launched from Dashboard "Share screen" card (?screen=true)
+    useEffect(() => {
+        if (!isInMeeting || autoScreenTriggeredRef.current || !signaling.socketId) return;
+        const params = new URLSearchParams(location.search);
+        if (params.get('screen') === 'true') {
+            autoScreenTriggeredRef.current = true;
+            handleToggleScreenShare();
+        }
+    }, [isInMeeting, signaling.socketId, location.search, handleToggleScreenShare]);
+
     useEffect(() => {
         if (!isInMeeting) return;
+        const effectiveQuality = (prefLowBw && stats.overallQuality === 'Good') ? 'Weak' : stats.overallQuality;
         peers.applyAdaptiveQuality({
             participantCount: peers.remoteVideos.length + 1,
-            isLocalSpeaker: media.audioVolume > 15 && media.audioEnabled,
+            isLocalSpeaker: localSpeaking && media.audioEnabled,
             isScreenSharing: media.isScreenSharing,
             isMobile,
-            qualityTier: stats.overallQuality
+            qualityTier: effectiveQuality
         });
-    }, [isInMeeting, peers.remoteVideos.length, media.audioVolume, media.audioEnabled, media.isScreenSharing, isMobile, stats.overallQuality, peers]);
+    }, [isInMeeting, peers.remoteVideos.length, localSpeaking, media.audioEnabled, media.isScreenSharing, isMobile, stats.overallQuality, prefLowBw, peers]);
 
     useEffect(() => {
         // Step 8: Ping health endpoint immediately to wake Render free-tier container
@@ -308,7 +374,8 @@ export default function VideoMeet() {
 
     const toggleCaptions = useCallback(() => {
         if (captionsActive) {
-            recognitionRef.current?.stop();
+            captionsActiveRef.current = false;
+            try { recognitionRef.current?.stop(); } catch (e) {}
             setCaptionsActive(false);
             setCaptionText('');
             return;
@@ -319,35 +386,60 @@ export default function VideoMeet() {
             return;
         }
         const rec = new SpeechRec();
-        rec.continuous = true; rec.interimResults = true;
+        rec.continuous = true;
+        rec.interimResults = true;
         rec.onresult = (e) => {
-            const transcript = Array.from(e.results).map(r => r[0].transcript).join('');
-            setCaptionText(transcript);
-            signaling.sendCaption?.(transcript, displayName);
+            // Send only active utterance window starting from e.resultIndex so captions never freeze past 300 chars
+            const startIdx = Math.max(0, e.resultIndex);
+            let segment = '';
+            for (let i = startIdx; i < e.results.length; i++) {
+                segment += e.results[i][0]?.transcript || '';
+            }
+            const cleanSegment = segment.trim();
+            if (cleanSegment) {
+                setCaptionText(cleanSegment);
+                signaling.sendCaption?.(cleanSegment, displayName);
+            }
             const last = e.results[e.results.length - 1];
             if (last?.isFinal && last[0]?.transcript?.trim()) {
                 transcriptHistoryRef.current.push(`${displayName || 'You'}: ${last[0].transcript.trim()}`);
             }
         };
-        rec.onerror = () => setCaptionsActive(false);
+        rec.onerror = () => {
+            captionsActiveRef.current = false;
+            setCaptionsActive(false);
+        };
+        rec.onend = () => {
+            if (captionsActiveRef.current) {
+                try { rec.start(); } catch (e) { setCaptionsActive(false); captionsActiveRef.current = false; }
+            }
+        };
         rec.start();
         recognitionRef.current = rec;
+        captionsActiveRef.current = true;
         setCaptionsActive(true);
     }, [captionsActive, displayName, signaling]);
 
+    useEffect(() => {
+        return () => {
+            captionsActiveRef.current = false;
+            try { recognitionRef.current?.stop(); } catch (e) {}
+        };
+    }, []);
+
     // Step 9: Generate Gemini Meeting Summary from in-memory transcript
     const handleGenerateAiSummary = async () => {
-        const transcript = transcriptHistoryRef.current.join("\n").trim();
+        const transcript = transcriptHistoryRef.current.join("\n").slice(-15000).trim();
         if (!transcript) {
             setToast({ open: true, message: "No transcript recorded yet. Enable captions during your meeting first.", severity: 'warning' });
             return;
         }
         setIsGeneratingAiSummary(true);
         try {
-            const res = await axios.post(`${server}/api/v1/users/ai_summary`, {
+            const res = await authClient.post('/ai_summary', {
                 roomCode: url,
                 transcript
-            }, { withCredentials: true });
+            });
             setAiSummaryText(res.data?.summary || "No summary returned.");
             setAiSummaryModalOpen(true);
         } catch (err) {
@@ -387,33 +479,52 @@ export default function VideoMeet() {
             signaling.notifyRecordingStopped();
             setToast({ open: true, message: "Recording saved to your device.", severity: 'success' });
         } else {
-            const started = recorderRef.current.startRecording(media.localStream, peers.remoteVideos);
+            const started = recorderRef.current.startRecording(media.localStream, peers.remoteVideos, media.screenStream);
             if (started) {
                 setIsRecording(true);
                 signaling.notifyRecordingStarted(displayName);
                 setToast({ open: true, message: "Recording started. Saved on your device.", severity: 'info' });
+            } else {
+                setToast({ open: true, message: "Recording is not supported or missing active streams in this browser.", severity: 'warning' });
             }
         }
-    }, [isRecording, media.localStream, peers.remoteVideos, displayName, signaling]);
+    }, [isRecording, media.localStream, media.screenStream, peers.remoteVideos, displayName, signaling]);
 
     const handleJoin = () => {
+        // Blur lobby focus so global keyboard hotkeys (M, V, C, H, S, P) work immediately on entry
+        if (document.activeElement && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+        }
         callStartTimeRef.current = Date.now();
         setIsInMeeting(true);
-        signaling.connect(displayName);
+        signaling.connect(displayName, {
+            audioEnabled: media.audioEnabled,
+            videoEnabled: media.videoEnabled
+        });
     };
 
-    const confirmLeave = async () => {
+    const saveCallHistoryNonBlocking = (durationSec, participantCount) => {
+        if (!localStorage.getItem('token')) return;
+        authClient.post('/add_to_activity', {
+            meeting_code: url,
+            duration: durationSec,
+            participantCount
+        }).catch(() => {});
+    };
+
+    const confirmLeave = () => {
         setLeaveConfirmOpen(false);
         if (isRecording) toggleRecording();
+        captionsActiveRef.current = false;
+        try { recognitionRef.current?.stop(); } catch (e) {}
+
         const durationSec = callStartTimeRef.current ? Math.round((Date.now() - callStartTimeRef.current) / 1000) : 0;
-        try {
-            await axios.post(`${server}/api/v1/users/add_to_activity`, {
-                meeting_code: url, duration: durationSec, participantCount: peers.remoteVideos.length + 1
-            }, { withCredentials: true });
-        } catch (e) {}
-        peers.closeAllPeers();
+        saveCallHistoryNonBlocking(durationSec, peers.remoteVideos.length + 1);
+
         signaling.disconnect();
-        setFeedbackOpen(true);
+        media.stopAllMedia();
+        peers.closeAllPeers();
+        navigate('/', { state: { feedbackRoom: url } });
     };
 
     const currentLocalSocketId = signaling.socketIdRef?.current || signaling.socketId;
@@ -437,7 +548,7 @@ export default function VideoMeet() {
                     lobbyParticipants={lobbyParticipants}
                     isServerWaking={signaling.isServerWaking}
                     onRetryServer={() => signaling.retryConnection(displayName)}
-                    onToggleVideo={media.toggleVideo} onToggleAudio={media.toggleAudio} onSwitchCamera={media.switchCamera}
+                    onToggleVideo={handleToggleVideo} onToggleAudio={handleToggleAudio} onSwitchCamera={media.switchCamera}
                     onSwitchMicrophone={media.switchMicrophone} onSwitchSpeaker={media.switchSpeaker}
                     onJoinWithoutMedia={media.joinWithoutMedia} onJoinMeeting={handleJoin} />
             ) : (
@@ -446,8 +557,8 @@ export default function VideoMeet() {
                         isRecording={isRecording || signaling.remoteRecording.isRecording} isVisible={controlsVisible}
                         isPrivateCall={signaling.isPrivateCall || url?.startsWith("p-")}
                         onCopyLink={() => { navigator.clipboard.writeText(window.location.href); setToast({ open: true, message: "Meeting link copied", severity: 'success' }); }}
-                        onTogglePeople={() => setPeopleOpen(d => !d)}
-                        onToggleHelp={() => setShortcutsOpen(s => !s)}
+                        onTogglePeople={handleTogglePeople}
+                        onToggleHelp={handleToggleHelp}
                         onOpenDiagnostics={() => setDiagnosticsOpen(true)} />
 
                     {/* Step 9: Participant Consent Banner for Gemini AI Summary */}
@@ -479,25 +590,29 @@ export default function VideoMeet() {
                     )}
 
                     <Stage localStream={media.localStream} screenStream={media.screenStream} isScreenSharing={media.isScreenSharing}
-                        remoteVideos={peers.remoteVideos} localName={displayName} localAvatar={userData?.avatar}
+                        remoteVideos={peers.remoteVideos} remoteMediaStates={signaling.remoteMediaStates}
+                        localName={displayName} localAvatar={userData?.avatar}
                         localSocketId={currentLocalSocketId} hostSocketId={signaling.hostSocketId}
                         videoEnabled={media.videoEnabled} audioEnabled={media.audioEnabled}
-                        localSpeaking={localSpeaking || (media.audioVolume > 15 && media.audioEnabled)}
+                        localSpeaking={localSpeaking && media.audioEnabled}
                         activeSpeakingPeers={combinedSpeakingPeers} peerQualities={stats.peerQualities} overallQuality={stats.overallQuality}
                         raisedHands={signaling.raisedHands} isLocalHandRaised={signaling.isHandRaised} viewMode={viewMode}
                         pinnedUser={pinnedUser} spotlightUser={signaling.spotlightUser}
                         activePresenterId={signaling.activePresenter?.presenterId}
-                        onPinUser={setPinnedUser} onSpotlightUser={signaling.spotlightParticipant} />
+                        onPinUser={setPinnedUser} onSpotlightUser={signaling.spotlightParticipant}
+                        isHost={signaling.isHost} />
 
                     <ControlDock videoEnabled={media.videoEnabled} audioEnabled={media.audioEnabled} isScreenSharing={media.isScreenSharing}
                         isHandRaised={signaling.isHandRaised} isRecording={isRecording} isHost={signaling.isHost} viewMode={viewMode}
-                        captionsActive={captionsActive} unreadMessages={signaling.newMessagesCount} onToggleAudio={media.toggleAudio}
-                        onToggleVideo={media.toggleVideo}
+                        captionsActive={captionsActive} unreadMessages={signaling.newMessagesCount}
+                        waitingCount={signaling.waitingUsers.length}
+                        onToggleAudio={handleToggleAudio}
+                        onToggleVideo={handleToggleVideo}
                         onToggleScreenShare={handleToggleScreenShare}
-                        onToggleHand={() => signaling.toggleRaiseHand(displayName)} onSendReaction={(em) => signaling.sendReaction(em, displayName)}
+                        onToggleHand={handleToggleHand} onSendReaction={(em) => signaling.sendReaction(em, displayName)}
                         onToggleViewMode={() => setViewMode(v => v === 'grid' ? 'speaker' : 'grid')} onToggleCaptions={toggleCaptions}
-                        onToggleChat={() => { setChatOpen(d => !d); signaling.setNewMessagesCount(0); }}
-                        onTogglePeople={() => setPeopleOpen(d => !d)} onToggleRecording={toggleRecording}
+                        onToggleChat={handleToggleChat}
+                        onTogglePeople={handleTogglePeople} onToggleRecording={toggleRecording}
                         onOpenSettings={() => setSettingsOpen(true)} onLeaveCall={() => setLeaveConfirmOpen(true)}
                         onActivity={setControlsVisible}
                         onTogglePiP={togglePiP}
@@ -557,6 +672,11 @@ export default function VideoMeet() {
                             <Button variant="danger" size="normal" onClick={() => {
                                 setLeaveConfirmOpen(false);
                                 if (isRecording) toggleRecording();
+                                captionsActiveRef.current = false;
+                                try { recognitionRef.current?.stop(); } catch (e) {}
+                                const durationSec = callStartTimeRef.current ? Math.round((Date.now() - callStartTimeRef.current) / 1000) : 0;
+                                saveCallHistoryNonBlocking(durationSec, peers.remoteVideos.length + 1);
+                                media.stopAllMedia();
                                 peers.closeAllPeers();
                                 signaling.endMeetingForAll();
                                 navigate('/', { state: { toast: (signaling.isPrivateCall || url?.startsWith("p-")) ? "You ended the call for both participants." : "You ended the meeting for all participants." } });
@@ -566,8 +686,6 @@ export default function VideoMeet() {
                         )}
                     </>
                 } />
-
-            <FeedbackModal open={feedbackOpen} onSubmit={(d) => axios.post(`${server}/api/v1/users/feedback`, { meetingCode: url, ...d }, { withCredentials: true })} onClose={() => navigate('/')} />
 
             {/* Room Capacity Reached Modal */}
             <Modal open={Boolean(roomFullInfo)} onClose={() => navigate('/')} title="Room capacity reached"
@@ -612,9 +730,19 @@ export default function VideoMeet() {
                 </Box>
             </Modal>
 
-            <Toast open={media.showMutedHint} message="You are speaking while muted" severity="info" />
+            <Toast
+                open={media.showMutedHint}
+                message="You are speaking while muted"
+                severity="info"
+                onClose={() => media.setShowMutedHint(false)}
+            />
             <Toast open={toast.open} message={toast.message} severity={toast.severity} onClose={() => setToast(t => ({ ...t, open: false }))} />
-            <Toast open={duplicateTab} message="You have this meeting open in another tab" severity="warning" />
+            <Toast
+                open={duplicateTab}
+                message="You have this meeting open in another tab"
+                severity="warning"
+                onClose={() => setDuplicateTab(false)}
+            />
         </Box>
     );
 }

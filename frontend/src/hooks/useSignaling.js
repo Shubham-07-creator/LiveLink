@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import io from 'socket.io-client';
 import server from '../environment';
 import { playChime } from '../utils/audioChimes';
@@ -6,6 +6,7 @@ import { playChime } from '../utils/audioChimes';
 export default function useSignaling({
     roomUrl,
     userData,
+    isChatOpen = false,
     onSignalReceived,
     onUserJoined,
     onUserLeft,
@@ -17,11 +18,19 @@ export default function useSignaling({
 } = {}) {
     const socketRef = useRef(null);
     const socketIdRef = useRef('');
+    const hostSocketIdRef = useRef('');
+    const isPrivateCallRef = useRef(Boolean(roomUrl?.startsWith("p-")));
+    const displayNameRef = useRef('');
+    const mediaStateRef = useRef({ audioEnabled: true, videoEnabled: true });
+    const isChatOpenRef = useRef(isChatOpen);
+    isChatOpenRef.current = isChatOpen;
+
     const [socketId, setSocketId] = useState('');
     const [hostSocketId, setHostSocketId] = useState('');
     const [isRoomLocked, setIsRoomLocked] = useState(false);
     const [roomPermissions, setRoomPermissions] = useState({ allowScreenShare: true, allowChat: true });
-    const [isPrivateCall, setIsPrivateCall] = useState(false);
+    const [isPrivateCall, setIsPrivateCall] = useState(Boolean(roomUrl?.startsWith("p-")));
+    const [remoteMediaStates, setRemoteMediaStates] = useState({});
     const [messages, setMessages] = useState([]);
     const [newMessagesCount, setNewMessagesCount] = useState(0);
     const [typingUser, setTypingUser] = useState(null);
@@ -63,8 +72,23 @@ export default function useSignaling({
         }
     }, []);
 
+    const sendMediaState = useCallback((state) => {
+        if (!state || typeof state !== 'object') return;
+        mediaStateRef.current = { ...mediaStateRef.current, ...state };
+        if (socketRef.current?.connected) {
+            socketRef.current.emit('toggle-media-state', mediaStateRef.current);
+        }
+    }, []);
+
     // Connect to Socket server and join room
-    const connect = useCallback((displayName) => {
+    const connect = useCallback((displayName, initialMediaState = null) => {
+        displayNameRef.current = displayName || '';
+        if (initialMediaState) {
+            mediaStateRef.current = {
+                audioEnabled: initialMediaState.audioEnabled !== false,
+                videoEnabled: initialMediaState.videoEnabled !== false
+            };
+        }
         if (socketRef.current) return;
 
         setIsServerWaking(false);
@@ -93,21 +117,38 @@ export default function useSignaling({
             setIsServerWaking(false);
             socketIdRef.current = socket.id;
             setSocketId(socket.id);
-            socket.emit('join-call', roomUrl, displayName, token, avatar);
+            socket.emit('join-call', roomUrl, displayNameRef.current, token, avatar, false, mediaStateRef.current);
         });
 
         socket.on('connect_error', () => {
             setIsServerWaking(true);
         });
 
-        // User joined room (with host designation, lock status, permissions, and private mode)
-        socket.on('user-joined', (id, clients, namesMap, avatarsMap, roomHost, locked, permissions, isPrivate) => {
+        // User joined room (with host designation, lock status, permissions, private mode, and media states)
+        socket.on('user-joined', (id, clients, namesMap, avatarsMap, roomHost, locked, permissions, isPrivate, mediaStatesMap) => {
             if (id !== socket.id) playChime('join');
-            if (roomHost) setHostSocketId(roomHost);
+            if (roomHost) {
+                hostSocketIdRef.current = roomHost;
+                setHostSocketId(roomHost);
+            }
             if (locked !== undefined) setIsRoomLocked(Boolean(locked));
             if (permissions) setRoomPermissions(permissions);
-            if (isPrivate !== undefined) setIsPrivateCall(Boolean(isPrivate));
+            if (isPrivate !== undefined) {
+                isPrivateCallRef.current = Boolean(isPrivate);
+                setIsPrivateCall(Boolean(isPrivate));
+            }
+            if (mediaStatesMap && typeof mediaStatesMap === 'object') {
+                setRemoteMediaStates(prev => ({ ...prev, ...mediaStatesMap }));
+            }
             callbacksRef.current.onUserJoined?.(id, clients, namesMap, avatarsMap, roomHost, socket.id, isPrivate);
+        });
+
+        socket.on('participant-media-changed', ({ socketId: peerId, audioEnabled, videoEnabled }) => {
+            if (!peerId) return;
+            setRemoteMediaStates(prev => ({
+                ...prev,
+                [peerId]: { audioEnabled: Boolean(audioEnabled), videoEnabled: Boolean(videoEnabled) }
+            }));
         });
 
         // WebRTC Signaling relay
@@ -127,14 +168,23 @@ export default function useSignaling({
                 delete next[leftId];
                 return next;
             });
+            setRemoteMediaStates(prev => {
+                const next = { ...prev };
+                delete next[leftId];
+                return next;
+            });
             callbacksRef.current.onUserLeft?.(leftId);
         });
 
         // Chat messages
         socket.on('chat-message', (data, sender, senderSocketId) => {
-            if (senderSocketId !== socket.id) playChime('message');
-            setMessages(prev => [...prev, { sender, data, socketId: senderSocketId, time: new Date() }]);
-            setNewMessagesCount(prev => prev + 1);
+            const isFromSelf = senderSocketId === socket.id;
+            if (!isFromSelf) playChime('message');
+            const now = new Date();
+            setMessages(prev => [...prev, { sender, data, socketId: senderSocketId, time: now, timestamp: now }]);
+            if (!isFromSelf && !isChatOpenRef.current) {
+                setNewMessagesCount(prev => prev + 1);
+            }
         });
 
         // Typing indicators
@@ -166,7 +216,7 @@ export default function useSignaling({
         socket.on('waiting-for-admission', () => setIsWaitingForAdmission(true));
         socket.on('admission-granted', () => {
             setIsWaitingForAdmission(false);
-            socket.emit('join-call', roomUrl, displayName, token, avatar, true);
+            socket.emit('join-call', roomUrl, displayNameRef.current, token, avatar, true, mediaStateRef.current);
         });
         socket.on('admission-denied', () => {
             setIsWaitingForAdmission(false);
@@ -174,7 +224,7 @@ export default function useSignaling({
         });
         socket.on('waiting-users-list', (list) => setWaitingUsers(list || []));
         socket.on('user-waiting', () => {
-            if (socket.id === hostSocketId) playChime('join');
+            if (socket.id === hostSocketIdRef.current) playChime('join');
         });
 
         // Moderation
@@ -182,8 +232,12 @@ export default function useSignaling({
         socket.on('force-mute', () => callbacksRef.current.onForceMute?.());
         socket.on('user-removed', ({ message }) => callbacksRef.current.onUserRemoved?.(message));
         socket.on('spotlight-changed', ({ spotlightId }) => setSpotlightUser(spotlightId));
-        socket.on('host-changed', ({ hostSocketId }) => {
-            setHostSocketId(hostSocketId);
+        socket.on('host-changed', ({ hostSocketId: nextHostId }) => {
+            hostSocketIdRef.current = nextHostId;
+            setHostSocketId(nextHostId);
+            if (nextHostId === socket.id) {
+                socket.emit('get-waiting-users');
+            }
             playChime('hand');
         });
 
@@ -229,7 +283,7 @@ export default function useSignaling({
             callbacksRef.current.onForceVideoOff?.(data);
         });
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [roomUrl, userData, hostSocketId]);
+    }, [roomUrl, userData]);
 
     // Host actions
     const lockRoom = useCallback((lock) => {
@@ -237,7 +291,11 @@ export default function useSignaling({
     }, [isHost]);
 
     const endMeetingForAll = useCallback(() => {
-        if (isHost) socketRef.current?.emit('end-meeting-for-all');
+        if (isPrivateCallRef.current) {
+            socketRef.current?.emit('end-call-for-both');
+        } else if (isHost) {
+            socketRef.current?.emit('end-meeting-for-all');
+        }
     }, [isHost]);
 
     const toggleScreenSharePermission = useCallback((allow) => {
@@ -340,10 +398,10 @@ export default function useSignaling({
             socketRef.current.once('screen-share-rejected', handleRejected);
             socketRef.current.emit('start-screen-share');
 
-            // Fallback timeout to prevent UI hang
+            // Timeout rejects so concurrent presenter races cannot silently bypass lock
             timeoutId = setTimeout(() => {
                 cleanup();
-                resolve(true);
+                reject(new Error("Screen sharing request timed out. Please try again."));
             }, 4000);
         });
     }, []);
@@ -382,7 +440,7 @@ export default function useSignaling({
         return () => disconnect();
     }, [disconnect]);
 
-    return {
+    return useMemo(() => ({
         socketRef,
         socketIdRef,
         socketId,
@@ -403,10 +461,12 @@ export default function useSignaling({
         spotlightUser,
         remoteRecording,
         remoteCaption,
+        remoteMediaStates,
         activePresenter,
         isServerWaking,
         aiSummaryEnabled,
         sendCaption,
+        sendMediaState,
         requestStartScreenShare,
         stopScreenShareSignal,
         toggleAiSummary,
@@ -433,5 +493,55 @@ export default function useSignaling({
         notifyRecordingStopped,
         setNewMessagesCount,
         disconnect
-    };
+    }), [
+        socketId,
+        hostSocketId,
+        isHost,
+        isRoomLocked,
+        roomPermissions,
+        isPrivateCall,
+        messages,
+        newMessagesCount,
+        typingUser,
+        raisedHands,
+        isHandRaised,
+        reactions,
+        waitingUsers,
+        isWaitingForAdmission,
+        admissionDenied,
+        spotlightUser,
+        remoteRecording,
+        remoteCaption,
+        remoteMediaStates,
+        activePresenter,
+        isServerWaking,
+        aiSummaryEnabled,
+        sendCaption,
+        sendMediaState,
+        requestStartScreenShare,
+        stopScreenShareSignal,
+        toggleAiSummary,
+        retryConnection,
+        connect,
+        sendSignal,
+        sendMessage,
+        sendTyping,
+        sendStopTyping,
+        sendReaction,
+        toggleRaiseHand,
+        lockRoom,
+        endMeetingForAll,
+        toggleScreenSharePermission,
+        toggleChatPermission,
+        forceStopVideo,
+        admitUser,
+        denyUser,
+        muteParticipant,
+        muteAll,
+        removeParticipant,
+        spotlightParticipant,
+        notifyRecordingStarted,
+        notifyRecordingStopped,
+        disconnect
+    ]);
 }

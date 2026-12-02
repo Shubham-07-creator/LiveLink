@@ -20,6 +20,65 @@ client.interceptors.request.use((config) => {
     return config;
 });
 
+// Single-flight 401 token refresh & stale session cleanup
+let refreshInFlight = null;
+const AUTH_SKIP_REFRESH_REGEX = /\/(login|register|google|refresh_token|forgot_password|reset_password|verify_email)/;
+
+const clearAuthStorageKeys = () => {
+    try {
+        localStorage.removeItem("token");
+        localStorage.removeItem("user_name");
+        localStorage.removeItem("user_avatar");
+        localStorage.removeItem("user_email");
+    } catch (e) {}
+};
+
+client.interceptors.response.use(
+    (response) => response,
+    async (error) => {
+        const originalRequest = error?.config;
+        const status = error?.response?.status;
+        if (
+            status === 401 &&
+            originalRequest &&
+            !originalRequest._retry &&
+            !AUTH_SKIP_REFRESH_REGEX.test(originalRequest.url || "") &&
+            localStorage.getItem("token")
+        ) {
+            originalRequest._retry = true;
+            try {
+                if (!refreshInFlight) {
+                    refreshInFlight = client
+                        .post("/refresh_token")
+                        .then((res) => {
+                            const newToken = res.data?.token;
+                            if (newToken) {
+                                localStorage.setItem("token", newToken);
+                            }
+                            return newToken;
+                        })
+                        .finally(() => {
+                            refreshInFlight = null;
+                        });
+                }
+                const newToken = await refreshInFlight;
+                if (newToken) {
+                    originalRequest.headers = originalRequest.headers || {};
+                    originalRequest.headers.Authorization = `Bearer ${newToken}`;
+                    return client(originalRequest);
+                }
+            } catch (refreshErr) {
+                clearAuthStorageKeys();
+                window.dispatchEvent(new Event("livelink-auth-cleared"));
+                return Promise.reject(refreshErr);
+            }
+            clearAuthStorageKeys();
+            window.dispatchEvent(new Event("livelink-auth-cleared"));
+        }
+        return Promise.reject(error);
+    }
+);
+
 export const authClient = client;
 
 export const AuthProvider = ({ children }) => {
@@ -49,13 +108,12 @@ export const AuthProvider = ({ children }) => {
         } catch (e) {}
     }, []);
 
-    // Load user profile on startup if token or session exists (stable useCallback)
+    // Load user profile on startup only if an access token exists
     const getUserProfile = useCallback(async () => {
         const token = localStorage.getItem("token");
+        if (!token) return null;
         try {
-            const res = await client.get("/profile", {
-                params: token ? { token } : {}
-            });
+            const res = await client.get("/profile");
             if (res.status === httpStatus.OK) {
                 persistUserData(res.data);
                 return res.data;
@@ -64,10 +122,16 @@ export const AuthProvider = ({ children }) => {
             console.warn("Could not fetch profile:", err.message);
             return null;
         }
+        return null;
     }, [persistUserData]);
 
     useEffect(() => {
-        getUserProfile();
+        const handleCleared = () => setUserData(null);
+        window.addEventListener("livelink-auth-cleared", handleCleared);
+        if (localStorage.getItem("token")) {
+            getUserProfile();
+        }
+        return () => window.removeEventListener("livelink-auth-cleared", handleCleared);
     }, [getUserProfile]);
 
     const handleRegister = async (arg1, arg2, arg3, arg4 = "", arg5 = "", arg6 = "") => {
@@ -84,7 +148,7 @@ export const AuthProvider = ({ children }) => {
             }
 
             const request = await client.post("/register", payload);
-            if (request.status === httpStatus.CREATED) {
+            if (request.status === httpStatus.CREATED || request.status === httpStatus.OK) {
                 return request.data.message;
             }
         } catch (err) {
@@ -154,10 +218,7 @@ export const AuthProvider = ({ children }) => {
     };
 
     const clearStoredCredentials = () => {
-        localStorage.removeItem("token");
-        localStorage.removeItem("user_name");
-        localStorage.removeItem("user_avatar");
-        localStorage.removeItem("user_email");
+        clearAuthStorageKeys();
         setUserData(null);
     };
 

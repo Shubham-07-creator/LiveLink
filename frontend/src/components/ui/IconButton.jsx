@@ -12,19 +12,22 @@ import { useThemeMode } from "../../contexts/ThemeContext";
  * - primary: primary color
  * - danger: danger color
  */
-export default function AppIconButton({
-  children,
-  tooltip = "",
-  variant = "default",
-  size = "normal", // 'normal' (40px) | 'large' (48px) | 'small' (32px)
-  shape = "rounded", // 'rounded' (12px) | 'round' (pill / 999px)
-  active = false,
-  disabled = false,
-  onClick,
-  ariaLabel,
-  sx = {},
-  ...props
-}) {
+const AppIconButton = React.forwardRef(function AppIconButton(
+  {
+    children,
+    tooltip = "",
+    variant = "default",
+    size = "normal", // 'normal' (40px) | 'large' (48px) | 'small' (32px)
+    shape = "rounded", // 'rounded' (12px) | 'round' (pill / 999px)
+    active = false,
+    disabled = false,
+    onClick,
+    ariaLabel,
+    sx = {},
+    ...props
+  },
+  ref
+) {
   const themeContext = useThemeMode();
   const tokens = themeContext?.tokens || {};
   const isDark = Boolean(themeContext?.isDark);
@@ -116,6 +119,7 @@ export default function AppIconButton({
 
   const button = (
     <IconButton
+      ref={ref}
       onClick={onClick}
       aria-label={label}
       disabled={disabled}
@@ -155,4 +159,8 @@ export default function AppIconButton({
   }
 
   return button;
-}
+});
+
+AppIconButton.displayName = "AppIconButton";
+
+export default AppIconButton;

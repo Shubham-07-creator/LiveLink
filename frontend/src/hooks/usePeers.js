@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
+import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import { calculateAdaptiveParams } from '../utils/adaptiveQuality';
 
 const DEFAULT_STUN_SERVERS = [
@@ -9,6 +9,7 @@ const DEFAULT_STUN_SERVERS = [
 
 export default function usePeers({ sendSignal, localStream, myId, onPeerStream, onPeerLeft } = {}) {
     const peersRef = useRef({});
+    const peerMetaRef = useRef({});
     const [remoteVideos, setRemoteVideos] = useState([]);
     const [isReconnecting, setIsReconnecting] = useState(false);
     const [reconnectFailed, setReconnectFailed] = useState(false);
@@ -56,7 +57,23 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
         const peer = peersRef.current[peerId];
         if (peer) {
             if (peer.disconnectTimer) clearTimeout(peer.disconnectTimer);
+            if (peer.remoteStream) {
+                peer.remoteStream.getTracks().forEach(t => {
+                    t.onmute = null;
+                    t.onunmute = null;
+                    t.onended = null;
+                });
+            }
             if (peer.pc) {
+                try {
+                    peer.pc.getReceivers?.().forEach(r => {
+                        if (r.track) {
+                            r.track.onmute = null;
+                            r.track.onunmute = null;
+                            r.track.onended = null;
+                        }
+                    });
+                } catch (e) {}
                 peer.pc.ontrack = null;
                 peer.pc.onicecandidate = null;
                 peer.pc.onconnectionstatechange = null;
@@ -66,10 +83,32 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
             }
             delete peersRef.current[peerId];
         }
+        delete peerMetaRef.current[peerId];
         setRemoteVideos(prev => prev.filter(v => v.socketId !== peerId));
         onPeerLeft?.(peerId);
         updateReconnectionState();
     }, [onPeerLeft, updateReconnectionState]);
+
+    const updatePeersMeta = useCallback((namesMap = {}, avatarsMap = {}) => {
+        Object.keys(namesMap || {}).forEach(id => {
+            const nextName = namesMap[id];
+            const nextAvatar = avatarsMap?.[id] ?? null;
+            peerMetaRef.current[id] = {
+                name: nextName || peerMetaRef.current[id]?.name || "Participant",
+                avatar: nextAvatar ?? peerMetaRef.current[id]?.avatar ?? null
+            };
+            if (peersRef.current[id]) {
+                if (nextName) peersRef.current[id].name = nextName;
+                if (nextAvatar) peersRef.current[id].avatar = nextAvatar;
+            }
+        });
+        setRemoteVideos(prev => prev.map(v => {
+            const meta = peerMetaRef.current[v.socketId];
+            if (!meta) return v;
+            if (v.name === meta.name && v.avatar === meta.avatar) return v;
+            return { ...v, name: meta.name, avatar: meta.avatar };
+        }));
+    }, []);
 
     // Create RTCPeerConnection with Perfect Negotiation
     const createPeer = useCallback((peerId, meta = {}) => {
@@ -93,6 +132,7 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
             iceCandidatePoolSize: 6
         });
 
+        const storedMeta = peerMetaRef.current[peerId] || {};
         const peerEntry = {
             pc,
             isPolite,
@@ -102,8 +142,8 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
             iceCandidateQueue: [],
             senders: {},
             disconnectTimer: null,
-            name: meta.name || "Participant",
-            avatar: meta.avatar || null,
+            name: meta.name || storedMeta.name || "Participant",
+            avatar: meta.avatar || storedMeta.avatar || null,
             remoteStream: new MediaStream()
         };
         peersRef.current[peerId] = peerEntry;
@@ -208,18 +248,32 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
             const streamToUse = (event.streams && event.streams[0]) ? event.streams[0] : peerEntry.remoteStream;
 
             const syncRemoteVideo = () => {
-                const freshStream = new MediaStream(streamToUse.getTracks());
-                const videoTracks = freshStream.getVideoTracks();
-                const hasVideo = videoTracks.length > 0 && videoTracks.some(t => t.enabled !== false);
+                // Guard against late async track.onended/onmute events firing after closePeer removed this peer
+                if (peersRef.current[peerId] !== peerEntry) return;
+                const videoTracks = streamToUse.getVideoTracks();
+                const hasVideo = videoTracks.length > 0 && videoTracks.some(t => t.readyState === 'live' && t.enabled !== false);
+                const sig = streamToUse.getTracks().map(t => `${t.id}:${t.readyState}:${t.muted}`).join('|');
 
                 setRemoteVideos(prev => {
                     const existingIndex = prev.findIndex(v => v.socketId === peerId);
+                    const existing = existingIndex !== -1 ? prev[existingIndex] : null;
+                    if (
+                        existing &&
+                        existing.stream === streamToUse &&
+                        existing.videoEnabled === hasVideo &&
+                        existing.name === peerEntry.name &&
+                        existing.avatar === peerEntry.avatar &&
+                        existing.trackSignature === sig
+                    ) {
+                        return prev;
+                    }
                     const item = {
                         socketId: peerId,
-                        stream: freshStream,
+                        stream: streamToUse,
                         name: peerEntry.name,
                         avatar: peerEntry.avatar,
-                        videoEnabled: hasVideo
+                        videoEnabled: hasVideo,
+                        trackSignature: sig
                     };
                     if (existingIndex !== -1) {
                         const copy = [...prev];
@@ -244,16 +298,26 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
                 setIsReconnecting(true);
                 if (!peerEntry.disconnectTimer) {
                     peerEntry.disconnectTimer = setTimeout(() => {
-                        if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+                        if (peersRef.current[peerId] === peerEntry && (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected')) {
                             try { pc.restartIce(); } catch (e) {}
                         }
                     }, 5000);
                 }
             } else if (state === 'failed') {
                 setIsReconnecting(true);
-                closePeer(peerId);
-                createPeer(peerId, meta);
+                if (!peerEntry.iceRestartedOnce) {
+                    peerEntry.iceRestartedOnce = true;
+                    try { pc.restartIce(); } catch (e) {}
+                } else {
+                    setTimeout(() => {
+                        if (peersRef.current[peerId] === peerEntry && (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed')) {
+                            closePeer(peerId);
+                            createPeer(peerId, meta);
+                        }
+                    }, 2000);
+                }
             } else if (state === 'connected') {
+                peerEntry.iceRestartedOnce = false;
                 if (peerEntry.disconnectTimer) {
                     clearTimeout(peerEntry.disconnectTimer);
                     peerEntry.disconnectTimer = null;
@@ -345,6 +409,10 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
                                     params.encodings[0].maxBitrate = 1200000; // Cap screen bitrate to 1.2Mbps
                                     params.encodings[0].maxFramerate = 15;    // Cap screen framerate to 10-15fps
                                     params.encodings[0].scaleResolutionDownBy = 1.0;
+                                } else {
+                                    // Restore standard camera encoding headroom when exiting screen share
+                                    delete params.encodings[0].maxFramerate;
+                                    params.encodings[0].maxBitrate = 1500000;
                                 }
                                 await sender.setParameters(params);
                             }
@@ -410,6 +478,27 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
         setIsReconnecting(false);
     }, [closePeer]);
 
+    // Sync tracks if localStream arrives or updates after peers were already created
+    useEffect(() => {
+        if (!localStream) return;
+        const tracks = localStream.getTracks();
+        Object.values(peersRef.current).forEach((peer) => {
+            if (!peer.pc) return;
+            tracks.forEach((track) => {
+                const sender = peer.senders?.[track.kind];
+                if (sender && typeof sender.replaceTrack === 'function') {
+                    if (sender.track !== track) {
+                        sender.replaceTrack(track).catch(() => {});
+                    }
+                } else {
+                    try {
+                        peer.senders[track.kind] = peer.pc.addTrack(track, localStream);
+                    } catch (e) {}
+                }
+            });
+        });
+    }, [localStream]);
+
     useEffect(() => {
         const handleBeforeUnload = () => closeAllPeers();
         window.addEventListener('beforeunload', handleBeforeUnload);
@@ -419,9 +508,13 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
         };
     }, [closeAllPeers]);
 
-    return {
+    return useMemo(() => ({
         peersRef, remoteVideos, isReconnecting, reconnectFailed, setRemoteVideos,
         setIceServers, createPeer, closePeer, closeAllPeers, handleSignal,
-        replaceTrackOnPeers, applyAdaptiveQuality
-    };
+        replaceTrackOnPeers, applyAdaptiveQuality, updatePeersMeta
+    }), [
+        remoteVideos, isReconnecting, reconnectFailed,
+        setIceServers, createPeer, closePeer, closeAllPeers, handleSignal,
+        replaceTrackOnPeers, applyAdaptiveQuality, updatePeersMeta
+    ]);
 }

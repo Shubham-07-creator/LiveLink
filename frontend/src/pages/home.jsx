@@ -5,7 +5,7 @@ import Navbar from "../components/Navbar";
 import Footer from "../components/Footer";
 import { AuthContext } from "../contexts/AuthContext";
 import { useThemeMode } from "../contexts/ThemeContext";
-import { generateRoomCode, isValidRoomCode } from "../utils/roomCode";
+import { generateRoomCode, isValidRoomCode, normalizeRoomInput } from "../utils/roomCode";
 import {
   Button,
   IconButton,
@@ -44,7 +44,6 @@ import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 function HomeComponent() {
   const navigate = useNavigate();
   const { 
-    addToUserHistory, 
     getHistoryOfUser, 
     userData,
     scheduleMeeting,
@@ -116,8 +115,8 @@ function HomeComponent() {
     try {
       const historyData = await getHistoryOfUser();
       if (Array.isArray(historyData)) {
-        const sorted = [...historyData].reverse().slice(0, 5);
-        setRecentMeetings(sorted);
+        // Backend already returns activity sorted newest-first ({ date: -1 })
+        setRecentMeetings(historyData.slice(0, 5));
       }
     } catch (e) {
       console.warn("Could not fetch user history:", e);
@@ -208,21 +207,16 @@ function HomeComponent() {
     return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(meeting.title)}&dates=${dates}&details=${encodeURIComponent(details)}&location=${encodeURIComponent(link)}`;
   };
 
-  const handleJoinCall = async (codeToJoin) => {
-    const code = codeToJoin || meetingCode.trim();
-    if (!code) {
+  const handleJoinCall = (codeToJoin) => {
+    const rawCode = codeToJoin || meetingCode.trim();
+    if (!rawCode) {
       showToast("Please enter a meeting code or paste a room link", "warning");
       return;
     }
-    const cleanCode = code.replace(/^https?:\/\/[^/]+\//, "").trim().toLowerCase();
+    const cleanCode = normalizeRoomInput(rawCode);
     if (!isValidRoomCode(cleanCode)) {
       showToast("Invalid room code format. Room codes must be formatted as xxxx-xxxx-xxxx or p-xxxx-xxxx-xxxx", "error");
       return;
-    }
-    try {
-      await addToUserHistory(cleanCode);
-    } catch (e) {
-      console.warn("Could not save to history:", e);
     }
     navigate(`/${cleanCode}`);
   };
@@ -333,7 +327,7 @@ function HomeComponent() {
                   {userData?.email || "Signed in"}
                 </Typography>
               </Box>
-              {userData?.isEmailVerified && (
+              {userData?.emailVerified && (
                 <Badge variant="success" sx={{ fontSize: "11px", py: "1px", px: "6px" }}>
                   Verified
                 </Badge>

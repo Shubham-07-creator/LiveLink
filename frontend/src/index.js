@@ -4,6 +4,18 @@ import './index.css';
 import App from './App';
 import reportWebVitals from './reportWebVitals';
 
+// Promote deferred Google Fonts stylesheet once loaded without blocking first paint
+const fontsLink = document.getElementById('livelink-fonts');
+if (fontsLink) {
+  if (fontsLink.sheet) {
+    fontsLink.media = 'all';
+  } else {
+    fontsLink.addEventListener('load', () => {
+      fontsLink.media = 'all';
+    }, { once: true });
+  }
+}
+
 const root = ReactDOM.createRoot(document.getElementById('root'));
 root.render(
   <React.StrictMode>

@@ -14,9 +14,13 @@ export default function NetworkDiagnosticsModal({ open, onClose, statsSummary = 
   const isDark = Boolean(themeContext?.isDark);
   const c = tokens?.colors || {};
 
-  const rtt = statsSummary.rtt || 24;
-  const loss = statsSummary.loss || "0.0";
-  const bitrate = statsSummary.bitrate || 1450;
+  const hasStats = statsSummary && (statsSummary.rtt > 0 || Number(statsSummary.bitrate) > 0 || Number(statsSummary.fps) > 0);
+  const rtt = statsSummary?.rtt ?? 0;
+  const loss = statsSummary?.loss ?? "0.0";
+  const bitrate = statsSummary?.bitrate ?? 0;
+  const fps = statsSummary?.fps ?? 0;
+  const codec = statsSummary?.codec || "Negotiating...";
+  const transport = statsSummary?.transport || "Direct UDP P2P (max-bundle)";
 
   const getStatusColor = () => {
     if (overallQuality === "Poor") return "#ef4444";
@@ -33,45 +37,45 @@ export default function NetworkDiagnosticsModal({ open, onClose, statsSummary = 
   const metrics = [
     {
       label: "Round Trip Time (Ping / RTT)",
-      value: `${rtt} ms`,
+      value: hasStats ? `${rtt} ms` : "Measuring...",
       benchmark: "< 50 ms ideal",
-      status: rtt < 80 ? "Optimal" : rtt < 180 ? "Normal" : "Slow",
-      color: rtt < 80 ? "#10b981" : rtt < 180 ? "#f59e0b" : "#ef4444"
+      status: !hasStats ? "Pending" : rtt < 80 ? "Optimal" : rtt < 180 ? "Normal" : "Slow",
+      color: !hasStats ? "#94a3b8" : rtt < 80 ? "#10b981" : rtt < 180 ? "#f59e0b" : "#ef4444"
     },
     {
       label: "Packet Loss Rate",
-      value: `${loss}%`,
+      value: hasStats ? `${loss}%` : "0.0%",
       benchmark: "< 1.0% ideal",
       status: parseFloat(loss) < 1.0 ? "Pristine" : parseFloat(loss) < 4.0 ? "Acceptable" : "Degraded",
       color: parseFloat(loss) < 1.0 ? "#10b981" : parseFloat(loss) < 4.0 ? "#f59e0b" : "#ef4444"
     },
     {
       label: "Video Bitrate",
-      value: `${bitrate} kbps`,
-      benchmark: "1200 - 1800 kbps",
-      status: "Active HD",
+      value: bitrate > 0 ? `${bitrate} kbps` : hasStats ? "Audio / Idle" : "Measuring...",
+      benchmark: "600 - 1800 kbps",
+      status: bitrate > 0 ? "Active" : "Standby",
       color: "#3b82f6"
     },
     {
       label: "Video Frame Rate",
-      value: "30 FPS",
-      benchmark: "Maintain-framerate active",
-      status: "Smooth",
-      color: "#10b981"
+      value: fps > 0 ? `${fps} FPS` : hasStats ? "Camera off" : "Measuring...",
+      benchmark: "Up to 30 FPS",
+      status: fps >= 24 ? "Smooth" : fps > 0 ? "Adaptive" : "Idle",
+      color: fps >= 24 ? "#10b981" : "#f59e0b"
     },
     {
       label: "Video / Audio Codecs",
-      value: "VP8 (HW) / Opus 48kHz",
-      benchmark: "Hardware Accelerated",
-      status: "Ultra HD",
+      value: codec,
+      benchmark: "DTLS-SRTP Encrypted",
+      status: hasStats ? "Negotiated" : "Pending",
       color: "#8b5cf6"
     },
     {
       label: "Network Transport",
-      value: "Direct UDP P2P (max-bundle)",
+      value: transport,
       benchmark: "Single-port multiplexed",
-      status: "P2P Direct",
-      color: "#10b981"
+      status: transport.includes("Relay") ? "TURN Relay" : "P2P Direct",
+      color: transport.includes("Relay") ? "#f59e0b" : "#10b981"
     }
   ];
 

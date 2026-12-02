@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useContext } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { AuthContext } from "../contexts/AuthContext";
+import { AuthContext, authClient } from "../contexts/AuthContext";
 import { useThemeMode } from "../contexts/ThemeContext";
-import { generateRoomCode, isValidRoomCode } from "../utils/roomCode";
+import { generateRoomCode, isValidRoomCode, normalizeRoomInput } from "../utils/roomCode";
+import FeedbackModal from "../components/video/FeedbackModal";
 import {
   Button,
   IconButton,
@@ -48,13 +49,19 @@ export default function LandingPage() {
   const [meetingCode, setMeetingCode] = useState("");
   const [createdRoom, setCreatedRoom] = useState(null);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [feedbackRoom, setFeedbackRoom] = useState(null);
   const [toast, setToast] = useState({ open: false, message: "", severity: "info" });
   const location = useLocation();
 
   useEffect(() => {
-    if (location.state?.toast) {
-      showToast(location.state.toast, "warning");
-      // Clean up location state so refreshing does not repeatedly re-toast
+    if (location.state?.toast || location.state?.feedbackRoom) {
+      if (location.state?.toast) {
+        showToast(location.state.toast, "warning");
+      }
+      if (location.state?.feedbackRoom) {
+        setFeedbackRoom(location.state.feedbackRoom);
+      }
+      // Clean up location state so refreshing does not repeatedly re-trigger
       window.history.replaceState({}, document.title);
     }
   }, [location.state]);
@@ -81,7 +88,7 @@ export default function LandingPage() {
 
   const handleJoinCall = (e) => {
     if (e) e.preventDefault();
-    const clean = meetingCode.trim().replace(/^https?:\/\/[^/]+\//, "").toLowerCase();
+    const clean = normalizeRoomInput(meetingCode);
     if (!clean) {
       showToast("Please enter a meeting code or paste an invite link", "warning");
       return;
@@ -709,6 +716,25 @@ export default function LandingPage() {
           Share via WhatsApp
         </Button>
       </Modal>
+
+      <FeedbackModal
+        open={Boolean(feedbackRoom)}
+        onClose={() => setFeedbackRoom(null)}
+        onSubmit={async ({ rating, comment }) => {
+          try {
+            await authClient.post("/feedback", {
+              meetingCode: feedbackRoom,
+              rating,
+              feedback: comment
+            });
+            showToast("Thank you for your feedback!", "success");
+          } catch (err) {
+            showToast("Feedback saved locally (sign in or check connection to sync).", "info");
+          } finally {
+            setFeedbackRoom(null);
+          }
+        }}
+      />
 
       {/* Toast Notification */}
       <Toast

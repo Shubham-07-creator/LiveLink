@@ -19,6 +19,8 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
   const localSourceRef = useRef(null);
   const remoteAnalysersRef = useRef(new Map());
   const rafIdRef = useRef(null);
+  const lastLocalSpeakingRef = useRef(false);
+  const lastSpeakingPeersRef = useRef({});
 
   // Initialize AudioContext lazily on user gesture/stream availability
   const getAudioContext = () => {
@@ -81,7 +83,8 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
     if (!ctx) return;
 
     const currentMap = remoteAnalysersRef.current;
-    const activePeerIds = new Set(remotePeers.map(p => p.id));
+    const getPeerId = (p) => p?.socketId || p?.id;
+    const activePeerIds = new Set(remotePeers.map(getPeerId).filter(Boolean));
 
     // Cleanup disconnected peers
     for (const [peerId, obj] of currentMap.entries()) {
@@ -91,9 +94,10 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
       }
     }
 
-    // Connect new peers
+    // Connect new peers (remoteVideos objects use socketId)
     remotePeers.forEach(peer => {
-      if (!currentMap.has(peer.id) && peer.stream) {
+      const peerId = getPeerId(peer);
+      if (peerId && !currentMap.has(peerId) && peer.stream) {
         const audioTracks = peer.stream.getAudioTracks();
         if (audioTracks.length > 0) {
           try {
@@ -102,7 +106,7 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
             analyser.smoothingTimeConstant = 0.4;
             const source = ctx.createMediaStreamSource(peer.stream);
             source.connect(analyser);
-            currentMap.set(peer.id, { analyser, source });
+            currentMap.set(peerId, { analyser, source });
           } catch (e) {
             // Safe ignore if track is not yet playable
           }
@@ -111,7 +115,7 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
     });
   }, [remotePeers]);
 
-  // Continuous loop to measure RMS volume with throttling (every ~100ms)
+  // Continuous loop to measure RMS volume with throttling (every ~100ms), only updating state on real changes
   useEffect(() => {
     let isRunning = true;
     let lastCheck = 0;
@@ -124,6 +128,7 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
         lastCheck = now;
 
         // Check local
+        let nextLocal = false;
         if (localAnalyserRef.current && !isAudioMuted) {
           const buffer = new Uint8Array(localAnalyserRef.current.frequencyBinCount);
           localAnalyserRef.current.getByteFrequencyData(buffer);
@@ -131,10 +136,11 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
           for (let i = 0; i < buffer.length; i++) {
             sum += buffer[i];
           }
-          const avg = sum / buffer.length;
-          setLocalSpeaking(avg > SPEECH_THRESHOLD);
-        } else {
-          setLocalSpeaking(false);
+          nextLocal = (sum / buffer.length) > SPEECH_THRESHOLD;
+        }
+        if (nextLocal !== lastLocalSpeakingRef.current) {
+          lastLocalSpeakingRef.current = nextLocal;
+          setLocalSpeaking(nextLocal);
         }
 
         // Check remotes
@@ -147,10 +153,19 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
             for (let i = 0; i < buffer.length; i++) {
               sum += buffer[i];
             }
-            const avg = sum / buffer.length;
-            newSpeaking[peerId] = avg > SPEECH_THRESHOLD;
+            newSpeaking[peerId] = (sum / buffer.length) > SPEECH_THRESHOLD;
           });
-          setSpeakingPeers(newSpeaking);
+          const prev = lastSpeakingPeersRef.current;
+          const prevKeys = Object.keys(prev);
+          const nextKeys = Object.keys(newSpeaking);
+          const changed = prevKeys.length !== nextKeys.length || nextKeys.some(k => prev[k] !== newSpeaking[k]);
+          if (changed) {
+            lastSpeakingPeersRef.current = newSpeaking;
+            setSpeakingPeers(newSpeaking);
+          }
+        } else if (Object.keys(lastSpeakingPeersRef.current).length > 0) {
+          lastSpeakingPeersRef.current = {};
+          setSpeakingPeers({});
         }
       }
 
