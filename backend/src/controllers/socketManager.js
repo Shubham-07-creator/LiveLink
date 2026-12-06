@@ -1,5 +1,6 @@
 import { Server } from "socket.io";
 import jwt from "jsonwebtoken";
+import { createCorsOriginValidator } from "../utils/corsConfig.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "LiveLinkSuperSecretJWTKey12345";
 const MAX_ROOM_PARTICIPANTS = parseInt(process.env.MAX_ROOM_PARTICIPANTS, 10) || 4;
@@ -71,21 +72,8 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 export const connectToSocket = (server) => {
-    // Step 6: Socket.IO fixed CORS allowlist from env (CLIENT_URLS, comma separated). Never reflect request origin.
-    const envRaw = process.env.CLIENT_URLS || process.env.CLIENT_URL || "http://localhost:3000";
-    const allowedOrigins = envRaw
-        .split(",")
-        .map(u => u.trim().replace(/\/+$/, ""))
-        .filter(Boolean);
-
-    const socketCorsOriginHandler = (origin, callback) => {
-        if (!origin) return callback(null, true);
-        const normalized = origin.trim().replace(/\/+$/, "");
-        if (allowedOrigins.includes(normalized)) {
-            return callback(null, normalized);
-        }
-        return callback(new Error("CORS policy violation: Origin not allowed"), false);
-    };
+    // Step 6: Socket.IO fixed CORS allowlist shared with Express HTTP middleware.
+    const socketCorsOriginHandler = createCorsOriginValidator();
 
     const io = new Server(server, {
         transports: ["websocket", "polling"],

@@ -11,6 +11,7 @@ import dns from "node:dns";
 import { connectToSocket } from "./controllers/socketManager.js";
 import userRoutes from "./routes/users.routes.js";
 import logger from "./utils/logger.js";
+import { createCorsOriginValidator } from "./utils/corsConfig.js";
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,26 +41,8 @@ app.use(helmet({
   contentSecurityPolicy: false
 }));
 
-// Step 6: CORS configured with a fixed allowlist from env (CLIENT_URLS, comma-separated).
-// Never reflect the request origin or match arbitrary subdomains.
-const parseClientUrls = () => {
-  const envRaw = process.env.CLIENT_URLS || process.env.CLIENT_URL || "http://localhost:3000";
-  return envRaw
-    .split(",")
-    .map(u => u.trim().replace(/\/+$/, ""))
-    .filter(Boolean);
-};
-
-const allowedOrigins = parseClientUrls();
-
-const corsOriginHandler = (origin, callback) => {
-  if (!origin) return callback(null, true); // Allow requests with no origin (e.g. mobile apps / curl / health checks)
-  const normalized = origin.trim().replace(/\/+$/, "");
-  if (allowedOrigins.includes(normalized)) {
-    return callback(null, normalized); // Explicitly return the matched allowlisted origin
-  }
-  return callback(new Error("CORS policy violation: Origin not allowed"), false);
-};
+// Step 6: CORS configured with a strict fixed allowlist from env (CLIENT_URLS).
+const corsOriginHandler = createCorsOriginValidator();
 
 // Enable GZIP compression for all responses (reduces JSON payload size by ~70%)
 app.use(compression());

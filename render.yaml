@@ -13,7 +13,7 @@ services:
       - key: PORT
         value: 10000
       - key: CLIENT_URLS
-        value: https://livelink-frontend.onrender.com
+        value: https://livelink-svqx.onrender.com,https://livelink-frontend.onrender.com
 
   # 2. LiveLink Frontend React Application (Static Site)
   - type: static

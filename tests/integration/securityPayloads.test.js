@@ -84,8 +84,29 @@ describe('Backend Integration: Security Payloads, CORS & Rate Limits', () => {
         .get('/health')
         .set('Origin', 'http://evil-attacker-site.com');
 
-      // CORS handler returns error, resulting in 500 or omitted allow header
+      // CORS handler rejects disallowed origins cleanly without Access-Control-Allow-Origin
+      expect(res.status).toBe(403);
       expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    });
+
+    it('allows official live Render frontend in production without permitting arbitrary origins', async () => {
+      const prevEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        const liveRes = await request(app)
+          .get('/health')
+          .set('Origin', 'https://livelink-svqx.onrender.com');
+        expect(liveRes.status).toBe(200);
+        expect(liveRes.headers['access-control-allow-origin']).toBe('https://livelink-svqx.onrender.com');
+
+        const evilRes = await request(app)
+          .get('/health')
+          .set('Origin', 'https://attacker-other.onrender.com');
+        expect(evilRes.status).toBe(403);
+        expect(evilRes.headers['access-control-allow-origin']).toBeUndefined();
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+      }
     });
   });
 

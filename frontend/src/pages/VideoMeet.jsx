@@ -589,6 +589,43 @@ export default function VideoMeet() {
                         </Box>
                     )}
 
+                    {!signaling.socketId && (signaling.isServerWaking || signaling.connectionError) && (
+                        <Box
+                            role="status"
+                            sx={{
+                                position: 'absolute',
+                                top: { xs: 58, sm: 66 },
+                                left: '50%',
+                                transform: 'translateX(-50%)',
+                                zIndex: 35,
+                                bgcolor: 'rgba(127, 29, 29, 0.94)',
+                                border: '1px solid rgba(248, 113, 113, 0.55)',
+                                borderRadius: tokens.radii.pill,
+                                px: 2,
+                                py: 0.75,
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 1.5,
+                                maxWidth: '92vw',
+                                boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+                                backdropFilter: 'blur(8px)'
+                            }}
+                        >
+                            <Typography sx={{ fontSize: '12px', fontWeight: 600, color: '#fecaca' }}>
+                                {signaling.connectionError
+                                    ? 'Unable to reach meeting server (connection or CORS blocked). Other participants cannot join yet.'
+                                    : 'Waking meeting server... Connecting you to peers.'}
+                            </Typography>
+                            <Button
+                                variant="secondary"
+                                size="small"
+                                onClick={() => signaling.retryConnection(displayName)}
+                            >
+                                Retry
+                            </Button>
+                        </Box>
+                    )}
+
                     <Stage localStream={media.localStream} screenStream={media.screenStream} isScreenSharing={media.isScreenSharing}
                         remoteVideos={peers.remoteVideos} remoteMediaStates={signaling.remoteMediaStates}
                         localName={displayName} localAvatar={userData?.avatar}

@@ -45,6 +45,7 @@ export default function useSignaling({
     const [remoteCaption, setRemoteCaption] = useState(null);
     const [activePresenter, setActivePresenter] = useState(null);
     const [isServerWaking, setIsServerWaking] = useState(false);
+    const [connectionError, setConnectionError] = useState('');
     const [aiSummaryEnabled, setAiSummaryEnabled] = useState(false);
 
     const typingTimeoutRef = useRef(null);
@@ -115,13 +116,15 @@ export default function useSignaling({
         socket.on('connect', () => {
             clearTimeout(wakingTimer);
             setIsServerWaking(false);
+            setConnectionError('');
             socketIdRef.current = socket.id;
             setSocketId(socket.id);
             socket.emit('join-call', roomUrl, displayNameRef.current, token, avatar, false, mediaStateRef.current);
         });
 
-        socket.on('connect_error', () => {
+        socket.on('connect_error', (err) => {
             setIsServerWaking(true);
+            setConnectionError(err?.message || 'Unable to connect to meeting server');
         });
 
         // User joined room (with host designation, lock status, permissions, private mode, and media states)
@@ -422,6 +425,7 @@ export default function useSignaling({
             socketRef.current = null;
         }
         setIsServerWaking(true);
+        setConnectionError('');
         // Wake server container via HTTP health check
         fetch(`${server}/health`).catch(() => {});
         setTimeout(() => {
@@ -464,6 +468,7 @@ export default function useSignaling({
         remoteMediaStates,
         activePresenter,
         isServerWaking,
+        connectionError,
         aiSummaryEnabled,
         sendCaption,
         sendMediaState,
@@ -515,6 +520,7 @@ export default function useSignaling({
         remoteMediaStates,
         activePresenter,
         isServerWaking,
+        connectionError,
         aiSummaryEnabled,
         sendCaption,
         sendMediaState,
