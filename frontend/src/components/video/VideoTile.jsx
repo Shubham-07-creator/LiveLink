@@ -57,12 +57,14 @@ export default function VideoTile({
     };
 
     videoEl.onloadedmetadata = playVideo;
-    playVideo();
+    if (!isVideoOff) {
+      playVideo();
+    }
 
     return () => {
       if (videoEl) videoEl.onloadedmetadata = null;
     };
-  }, [stream]);
+  }, [stream, isVideoOff]);
 
   const handlePiP = async (e) => {
     e.stopPropagation();

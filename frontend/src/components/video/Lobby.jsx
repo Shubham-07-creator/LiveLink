@@ -30,6 +30,7 @@ export default function Lobby({
   videoEnabled,
   audioEnabled,
   permissionDenied,
+  mediaError = "",
   audioVolume = 0,
   videoDevices = [],
   audioInputDevices = [],
@@ -43,6 +44,7 @@ export default function Lobby({
   onSwitchCamera,
   onSwitchMicrophone,
   onSwitchSpeaker,
+  onRetryMedia,
   isServerWaking = false,
   onRetryServer,
   onJoinWithoutMedia,
@@ -53,10 +55,15 @@ export default function Lobby({
   const roomCode = window.location.pathname.replace(/^\//, "");
 
   useEffect(() => {
-    if (videoRef.current && localStream) {
-      videoRef.current.srcObject = localStream;
+    const el = videoRef.current;
+    if (!el || !localStream) return;
+    if (el.srcObject !== localStream) {
+      el.srcObject = localStream;
     }
-  }, [localStream]);
+    if (videoEnabled) {
+      el.play().catch(() => {});
+    }
+  }, [localStream, videoEnabled]);
 
   const micBars = [10, 25, 45, 65, 85];
 
@@ -95,7 +102,7 @@ export default function Lobby({
             }}
             action={
               <Box sx={{ display: "flex", gap: 1 }}>
-                <Button variant="ghost" size="small" onClick={() => window.location.reload()}>
+                <Button variant="ghost" size="small" onClick={() => (onRetryMedia ? onRetryMedia() : window.location.reload())}>
                   Try again
                 </Button>
                 <Button variant="secondary" size="small" onClick={onJoinWithoutMedia}>
@@ -108,16 +115,37 @@ export default function Lobby({
           </Alert>
         )}
 
+        {!permissionDenied && Boolean(mediaError) && (
+          <Alert
+            severity="warning"
+            sx={{
+              mb: 3,
+              borderRadius: tokens.radii.button,
+              bgcolor: "rgba(245, 158, 11, 0.15)",
+              color: "#fef3c7",
+              fontSize: "13px",
+              border: "1px solid rgba(245, 158, 11, 0.3)"
+            }}
+            action={
+              <Button variant="secondary" size="small" onClick={() => (onRetryMedia ? onRetryMedia() : onToggleVideo?.())}>
+                Retry camera
+              </Button>
+            }
+          >
+            {mediaError}
+          </Alert>
+        )}
+
         <Box
           sx={{
             display: "grid",
-            gridTemplateColumns: { xs: "1fr", md: "1.4fr 1fr" },
+            gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "minmax(0, 1.4fr) minmax(0, 1fr)" },
             gap: 3.5,
             alignItems: "start"
           }}
         >
           {/* Left: 16:9 Video Preview & Mic Meter */}
-          <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <Box sx={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
             <Box
               sx={{
                 position: "relative",
@@ -233,7 +261,7 @@ export default function Lobby({
           </Box>
 
           {/* Right: Device Dropdowns & Join Form */}
-          <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <Box sx={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
             {/* Step 8: Cold-start waking notification with retry */}
             {isServerWaking && (
               <Box

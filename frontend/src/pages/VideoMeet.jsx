@@ -122,7 +122,16 @@ export default function VideoMeet() {
     const mediaStateSyncRef = useRef({ audioEnabled: media.audioEnabled, videoEnabled: media.videoEnabled });
     useEffect(() => {
         mediaStateSyncRef.current = { audioEnabled: media.audioEnabled, videoEnabled: media.videoEnabled };
-    }, [media.audioEnabled, media.videoEnabled]);
+        if (isInMeeting && signalingRef.current?.socketIdRef?.current) {
+            signalingRef.current?.sendMediaState?.(mediaStateSyncRef.current);
+        }
+    }, [isInMeeting, media.audioEnabled, media.videoEnabled]);
+
+    useEffect(() => {
+        if (isInMeeting && media.mediaError) {
+            setToast({ open: true, message: media.mediaError, severity: 'warning' });
+        }
+    }, [isInMeeting, media.mediaError]);
 
     const handleToggleAudio = useCallback(() => {
         const nextAudio = media.toggleAudio();
@@ -542,6 +551,7 @@ export default function VideoMeet() {
                 <Lobby localStream={media.localStream} username={displayName} onUsernameChange={setDisplayName}
                     isLoggedIn={isLoggedIn} userAvatar={userData?.avatar || localStorage.getItem("user_avatar")}
                     videoEnabled={media.videoEnabled} audioEnabled={media.audioEnabled} permissionDenied={media.permissionDenied}
+                    mediaError={media.mediaError}
                     audioVolume={media.audioVolume} videoDevices={media.videoDevices} audioInputDevices={media.audioInputDevices}
                     audioOutputDevices={media.audioOutputDevices} selectedCamera={media.selectedCamera}
                     selectedMicrophone={media.selectedMicrophone} selectedSpeaker={media.selectedSpeaker}
@@ -550,6 +560,7 @@ export default function VideoMeet() {
                     onRetryServer={() => signaling.retryConnection(displayName)}
                     onToggleVideo={handleToggleVideo} onToggleAudio={handleToggleAudio} onSwitchCamera={media.switchCamera}
                     onSwitchMicrophone={media.switchMicrophone} onSwitchSpeaker={media.switchSpeaker}
+                    onRetryMedia={media.initMedia}
                     onJoinWithoutMedia={media.joinWithoutMedia} onJoinMeeting={handleJoin} />
             ) : (
                 <>

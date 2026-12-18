@@ -9,7 +9,10 @@ export const createSilenceTrack = () => {
         oscillator.start();
         if (ctx.state === 'suspended') ctx.resume();
         const track = dst.stream.getAudioTracks()[0];
-        track.enabled = false;
+        if (track) {
+            track.enabled = false;
+            track.__isFallback = true;
+        }
         return track;
     } catch (e) {
         return null;
@@ -25,7 +28,10 @@ export const createBlackVideoTrack = ({ width = 640, height = 480 } = {}) => {
         ctx.fillRect(0, 0, width, height);
         const stream = canvas.captureStream(10);
         const track = stream.getVideoTracks()[0];
-        track.enabled = false;
+        if (track) {
+            track.enabled = false;
+            track.__isFallback = true;
+        }
         return track;
     } catch (e) {
         return null;

@@ -166,4 +166,37 @@ test.describe('E2E Layer 4: Screen Share, Single Presenter Rule, Stop Mechanisms
 
     await ctx.close();
   });
+
+  test('recovers camera when toggled ON after temporary NotReadableError hardware lock', async ({ browser }) => {
+    const ctx = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 800 } });
+    await ctx.addInitScript(() => {
+      window.__blockCam = true;
+      const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = (constraints) => {
+        if (window.__blockCam && constraints?.video) {
+          return Promise.reject(new DOMException('Could not start video source', 'NotReadableError'));
+        }
+        return origGetUserMedia(constraints);
+      };
+    });
+
+    const page = await ctx.newPage();
+    const room = makeRoom();
+    await page.goto(`/${room}`, { waitUntil: 'domcontentloaded' });
+
+    // User sees friendly in-use error message in Lobby
+    await expect(page.getByText(/currently in use by another app or browser tab/i).first()).toBeVisible({ timeout: 15000 });
+
+    // Release camera lock, click Toggle camera ON -> real camera recovers and displays video
+    await page.evaluate(() => { window.__blockCam = false; });
+    await page.getByRole('button', { name: 'Toggle camera' }).click();
+
+    await expect(page.getByText(/currently in use by another app or browser tab/i)).not.toBeVisible({ timeout: 10000 });
+    await page.waitForFunction(() => {
+      const vid = document.querySelector('video');
+      return vid && vid.style.display !== 'none' && vid.videoWidth > 0;
+    }, { timeout: 15000 });
+
+    await ctx.close();
+  });
 });

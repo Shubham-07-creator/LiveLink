@@ -11,12 +11,28 @@ const AUDIO_CONSTRAINTS = {
 };
 
 const getVideoConstraints = (cameraId) => ({
-    ...(cameraId ? { deviceId: { exact: cameraId } } : {}),
+    ...(cameraId ? { deviceId: { exact: cameraId } } : { facingMode: "user" }),
     width: { ideal: 1280, max: 1920 },
     height: { ideal: 720, max: 1080 },
-    frameRate: { ideal: 30, min: 24, max: 30 },
-    facingMode: "user"
+    frameRate: { ideal: 30, max: 30 }
 });
+
+const getFriendlyMediaError = (err, deviceLabel = 'Camera') => {
+    const name = err?.name || '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        return `${deviceLabel} access is blocked by your browser. Click the site settings icon in the address bar to allow permissions.`;
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+        return `${deviceLabel} is currently in use by another app or browser tab. Close it and retry.`;
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        return `No ${deviceLabel.toLowerCase()} device was found on this system.`;
+    }
+    if (name === 'OverconstrainedError') {
+        return `Selected ${deviceLabel.toLowerCase()} does not support the requested resolution.`;
+    }
+    return `Could not start ${deviceLabel.toLowerCase()}: ${err?.message || 'Unknown device error'}`;
+};
 
 export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScreenShareEnded, isInMeeting = false, initialMuted = false, initialCamOff = false } = {}) {
     const [localStream, setLocalStream] = useState(null);
@@ -25,6 +41,7 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     const [audioEnabled, setAudioEnabled] = useState(!initialMuted);
     const [isScreenSharing, setIsScreenSharing] = useState(false);
     const [permissionDenied, setPermissionDenied] = useState(false);
+    const [mediaError, setMediaError] = useState('');
     const [videoDevices, setVideoDevices] = useState([]);
     const [audioInputDevices, setAudioInputDevices] = useState([]);
     const [audioOutputDevices, setAudioOutputDevices] = useState([]);
@@ -140,21 +157,27 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
             applyStreamPrefsAndSync(stream);
             setLocalStream(stream);
             setPermissionDenied(false);
+            setMediaError('');
             startAudioVisualizer(stream);
             await loadDevices();
         } catch (err) {
             if (!mountedRef.current || requestId !== initRequestIdRef.current) return;
             if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
                 setPermissionDenied(true);
+                setMediaError(getFriendlyMediaError(err, 'Camera or microphone'));
                 setVideoEnabled(false);
                 setAudioEnabled(false);
             } else {
                 let fallbackStream = null;
+                let videoInitErr = err;
                 try {
                     const vid = await navigator.mediaDevices.getUserMedia({ video: true });
                     if (!mountedRef.current || requestId !== initRequestIdRef.current) { vid.getTracks().forEach(t => t.stop()); return; }
                     fallbackStream = vid;
-                } catch (e) {}
+                    videoInitErr = null;
+                } catch (vErr) {
+                    videoInitErr = vErr;
+                }
                 try {
                     const aud = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
                     if (!mountedRef.current || requestId !== initRequestIdRef.current) {
@@ -172,12 +195,14 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
                     localStreamRef.current = fallbackStream;
                     applyStreamPrefsAndSync(fallbackStream);
                     setLocalStream(fallbackStream);
+                    setMediaError(videoInitErr ? getFriendlyMediaError(videoInitErr, 'Camera') : '');
                     if (fallbackStream.getAudioTracks().length) {
                         startAudioVisualizer(fallbackStream);
                     }
                 } else {
                     setVideoEnabled(false);
                     setAudioEnabled(false);
+                    setMediaError(getFriendlyMediaError(videoInitErr || err, 'Camera'));
                 }
             }
             await loadDevices();
@@ -197,20 +222,75 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
         setPermissionDenied(false);
     }, []);
 
+    const acquireVideoTrack = useCallback(async (cameraId = selectedCamera) => {
+        if (!navigator.mediaDevices?.getUserMedia) {
+            setMediaError('Camera access requires HTTPS or localhost.');
+            return false;
+        }
+        try {
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: getVideoConstraints(cameraId) });
+            } catch (constraintErr) {
+                if (constraintErr.name === 'NotAllowedError' || constraintErr.name === 'PermissionDeniedError') {
+                    throw constraintErr;
+                }
+                stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            }
+            const newTrack = stream.getVideoTracks()[0];
+            if (!newTrack) return false;
+            if (!mountedRef.current) { stream.getTracks().forEach(t => t.stop()); return false; }
+
+            if (!localStreamRef.current) {
+                localStreamRef.current = new MediaStream([newTrack]);
+            } else {
+                const oldTrack = localStreamRef.current.getVideoTracks()[0];
+                if (oldTrack) {
+                    localStreamRef.current.removeTrack(oldTrack);
+                    try { oldTrack.stop(); } catch (e) {}
+                }
+                localStreamRef.current.addTrack(newTrack);
+            }
+            newTrack.enabled = true;
+            setLocalStream(new MediaStream(localStreamRef.current.getTracks()));
+            setVideoEnabled(true);
+            setPermissionDenied(false);
+            setMediaError('');
+            onTrackReplaced?.('video', newTrack);
+            loadDevices();
+            return true;
+        } catch (err) {
+            if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+                setPermissionDenied(true);
+            }
+            setMediaError(getFriendlyMediaError(err, 'Camera'));
+            setVideoEnabled(false);
+            return false;
+        }
+    }, [selectedCamera, onTrackReplaced, loadDevices]);
+
     const switchCamera = useCallback(async (deviceId) => {
         setSelectedCamera(deviceId);
-        if (!localStreamRef.current) return;
+        if (!localStreamRef.current) {
+            await acquireVideoTrack(deviceId);
+            return;
+        }
         try {
             const stream = await navigator.mediaDevices.getUserMedia({ video: getVideoConstraints(deviceId) });
             const newTrack = stream.getVideoTracks()[0];
             const oldTrack = localStreamRef.current.getVideoTracks()[0];
+            const shouldEnable = oldTrack?.__isFallback ? true : videoEnabled;
             if (oldTrack) { localStreamRef.current.removeTrack(oldTrack); oldTrack.stop(); }
             localStreamRef.current.addTrack(newTrack);
-            newTrack.enabled = videoEnabled;
+            newTrack.enabled = shouldEnable;
+            setVideoEnabled(shouldEnable);
             setLocalStream(new MediaStream(localStreamRef.current.getTracks()));
+            setMediaError('');
             onTrackReplaced?.('video', newTrack);
-        } catch (e) {}
-    }, [videoEnabled, onTrackReplaced]);
+        } catch (err) {
+            setMediaError(getFriendlyMediaError(err, 'Camera'));
+        }
+    }, [videoEnabled, onTrackReplaced, acquireVideoTrack]);
 
     const switchMicrophone = useCallback(async (deviceId) => {
         setSelectedMicrophone(deviceId);
@@ -236,10 +316,17 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     }, []);
 
     const toggleVideo = useCallback(() => {
-        const track = localStreamRef.current?.getVideoTracks()[0];
-        if (track) { track.enabled = !track.enabled; setVideoEnabled(track.enabled); return track.enabled; }
+        const track = localStreamRef.current?.getVideoTracks?.()[0];
+        if (track && track.readyState === 'live' && !track.__isFallback) {
+            track.enabled = !track.enabled;
+            setVideoEnabled(track.enabled);
+            setMediaError('');
+            return track.enabled;
+        }
+        // Recover missing, ended, or synthetic fallback camera tracks on user click
+        acquireVideoTrack(selectedCamera);
         return false;
-    }, []);
+    }, [acquireVideoTrack, selectedCamera]);
 
     const toggleAudio = useCallback(() => {
         const track = localStreamRef.current?.getAudioTracks()[0];
@@ -342,7 +429,7 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     }, [loadDevices, stopAllMedia]);
 
     return {
-        localStream, screenStream, videoEnabled, audioEnabled, isScreenSharing, permissionDenied,
+        localStream, screenStream, videoEnabled, audioEnabled, isScreenSharing, permissionDenied, mediaError, setMediaError,
         videoDevices, audioInputDevices, audioOutputDevices, selectedCamera, selectedMicrophone, selectedSpeaker,
         audioVolume, showMutedHint, setShowMutedHint, initMedia, joinWithoutMedia, loadDevices, switchCamera, switchMicrophone, switchSpeaker,
         toggleVideo, toggleAudio, startScreenShare, stopScreenShare, stopAudioVisualizer, stopAllMedia
