@@ -199,4 +199,132 @@ test.describe('E2E Layer 4: Screen Share, Single Presenter Rule, Stop Mechanisms
 
     await ctx.close();
   });
+
+  test('recovers microphone mid-call after temporary NotReadableError lock and attaches live audio sender', async ({ browser }) => {
+    test.setTimeout(90000);
+    const room = makeRoom();
+
+    const ctxA = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 800 } });
+    await ctxA.addInitScript(() => {
+      window.__blockMic = true;
+      window.__pcs = [];
+      const OrigPC = window.RTCPeerConnection;
+      window.RTCPeerConnection = function (...args) {
+        const pc = new OrigPC(...args);
+        window.__pcs.push(pc);
+        return pc;
+      };
+      window.RTCPeerConnection.prototype = OrigPC.prototype;
+      window.RTCPeerConnection.getCapabilities = OrigPC.getCapabilities?.bind(OrigPC);
+
+      const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = (constraints) => {
+        if (window.__blockMic && constraints?.audio) {
+          return Promise.reject(new DOMException('Could not start audio source', 'NotReadableError'));
+        }
+        return origGetUserMedia(constraints);
+      };
+    });
+    const pageA = await ctxA.newPage();
+
+    const ctxB = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 800 } });
+    const pageB = await ctxB.newPage();
+
+    await pageA.goto(`/${room}`, { waitUntil: 'domcontentloaded' });
+    await expect(pageA.getByText(/Microphone is currently in use/i).first()).toBeVisible({ timeout: 15000 });
+    await pageA.getByPlaceholder(/Enter your name/i).first().fill('MicLocker');
+    await pageA.getByRole('button', { name: 'Join meeting' }).first().click();
+    await expect(pageA.getByText(room).first()).toBeVisible({ timeout: 15000 });
+
+    await joinRoom(pageB, room, 'Listener');
+
+    await pageA.waitForFunction(() => window.__pcs.length > 0, { timeout: 15000 });
+    await pageB.waitForFunction(() => document.querySelectorAll('video').length >= 2, { timeout: 15000 });
+
+    // Release mic lock and click Turn on mic mid-call
+    await pageA.evaluate(() => { window.__blockMic = false; });
+    await pageA.mouse.move(640, 750);
+    await pageA.getByRole('button', { name: 'Turn on mic' }).click();
+
+    await expect(pageA.getByRole('button', { name: 'Turn off mic' })).toBeVisible({ timeout: 10000 });
+    await pageA.waitForFunction(() => {
+      return window.__pcs.some(pc =>
+        pc.getSenders().some(s => s.track && s.track.kind === 'audio' && s.track.readyState === 'live')
+      );
+    }, { timeout: 15000 });
+
+    await pageB.waitForFunction(() => {
+      const aud = document.querySelector('audio[data-remote-audio="true"]');
+      return aud && !aud.muted && aud.srcObject && aud.srcObject.getAudioTracks().some(t => t.readyState === 'live');
+    }, { timeout: 15000 });
+
+    await ctxA.close();
+    await ctxB.close();
+  });
+
+  test('plays remote audio via dedicated audio element even when remote camera is turned OFF', async ({ browser }) => {
+    test.setTimeout(90000);
+    const room = makeRoom();
+
+    const ctxA = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 800 } });
+    const pageA = await ctxA.newPage();
+
+    const ctxB = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 800 } });
+    const pageB = await ctxB.newPage();
+
+    await joinRoom(pageA, room, 'Speaker');
+    await joinRoom(pageB, room, 'Listener');
+
+    await pageB.waitForFunction(() => {
+      const aud = document.querySelector('audio[data-remote-audio="true"]');
+      return aud && !aud.muted && !aud.paused && aud.srcObject?.getAudioTracks().some(t => t.readyState === 'live');
+    }, { timeout: 20000 });
+
+    // Speaker turns camera OFF while mic remains ON
+    await pageA.mouse.move(640, 750);
+    await pageA.getByRole('button', { name: 'Turn off camera' }).click();
+
+    // Verify Listener's remote audio remains mounted, unmuted, and actively playing while remote video hides
+    await pageB.waitForFunction(() => {
+      const remoteVideo = document.querySelector('video[data-remote="true"]');
+      const remoteAudio = document.querySelector('audio[data-remote-audio="true"]');
+      return (
+        remoteVideo &&
+        remoteVideo.style.display === 'none' &&
+        remoteAudio &&
+        !remoteAudio.muted &&
+        !remoteAudio.paused &&
+        remoteAudio.srcObject?.getAudioTracks().some(t => t.readyState === 'live')
+      );
+    }, { timeout: 15000 });
+
+    await ctxA.close();
+    await ctxB.close();
+  });
+
+  test('falls back to plain audio:true when audio constraints trigger OverconstrainedError', async ({ browser }) => {
+    const ctx = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 800 } });
+    await ctx.addInitScript(() => {
+      const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = (constraints) => {
+        if (constraints?.audio && typeof constraints.audio === 'object' && 'echoCancellation' in constraints.audio) {
+          return Promise.reject(new DOMException('Unsupported audio constraint', 'OverconstrainedError'));
+        }
+        return origGetUserMedia(constraints);
+      };
+    });
+
+    const page = await ctx.newPage();
+    const uncaughtErrors = [];
+    page.on('pageerror', err => uncaughtErrors.push(err.message));
+
+    const room = makeRoom();
+    await joinRoom(page, room, 'BluetoothFallback');
+
+    await page.mouse.move(640, 750);
+    await expect(page.getByRole('button', { name: 'Turn off mic' })).toBeVisible({ timeout: 10000 });
+    expect(uncaughtErrors).toEqual([]);
+
+    await ctx.close();
+  });
 });

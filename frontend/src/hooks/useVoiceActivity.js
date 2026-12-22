@@ -180,9 +180,20 @@ export default function useVoiceActivity(localStream, isAudioMuted, remotePeers 
     };
   }, [isAudioMuted]);
 
-  // Global teardown
+  // Global teardown & user-gesture resume for browsers that suspend Web Audio before first click
   useEffect(() => {
+    const resumeIfSuspended = () => {
+      if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", resumeIfSuspended);
+    window.addEventListener("keydown", resumeIfSuspended);
+    window.addEventListener("touchstart", resumeIfSuspended);
     return () => {
+      window.removeEventListener("pointerdown", resumeIfSuspended);
+      window.removeEventListener("keydown", resumeIfSuspended);
+      window.removeEventListener("touchstart", resumeIfSuspended);
       if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
         try { audioCtxRef.current.close(); } catch (e) {}
       }

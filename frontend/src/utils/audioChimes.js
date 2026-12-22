@@ -11,15 +11,27 @@ export const setReactionSoundsEnabled = (enabled) => {
     isReactionSoundActive = Boolean(enabled);
 };
 
+let sharedAudioCtx = null;
+
+const getSharedAudioContext = () => {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+        sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+        sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+};
+
 export const playChime = (type) => {
     if (type !== 'beep' && !isSoundChimeActive) return;
     if (type === 'pop' && !isReactionSoundActive) return;
 
     try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        const ctx = new AudioCtx();
-        if (ctx.state === 'suspended') ctx.resume();
+        const ctx = getSharedAudioContext();
+        if (!ctx) return;
 
         if (type === 'join') {
             const osc = ctx.createOscillator();

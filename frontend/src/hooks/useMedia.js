@@ -1,14 +1,12 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { createSilenceTrack, createBlackVideoTrack } from '../utils/mediaFallback';
 
-const AUDIO_CONSTRAINTS = {
+const getAudioConstraints = (micId) => ({
+    ...(micId ? { deviceId: { exact: micId } } : {}),
     echoCancellation: true,
     noiseSuppression: true,
-    autoGainControl: true,
-    channelCount: 1,
-    sampleRate: 48000,
-    latency: { ideal: 0.01, max: 0.05 }
-};
+    autoGainControl: true
+});
 
 const getVideoConstraints = (cameraId) => ({
     ...(cameraId ? { deviceId: { exact: cameraId } } : { facingMode: "user" }),
@@ -58,6 +56,9 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     const screenStreamRef = useRef(null);
     const mountedRef = useRef(true);
     const initRequestIdRef = useRef(0);
+    const acquiringAudioRef = useRef(false);
+    const visualizerUnlockCleanupRef = useRef(null);
+    const screenAudioMixerRef = useRef(null);
     const isInMeetingRef = useRef(isInMeeting);
     isInMeetingRef.current = isInMeeting;
     const lastVolumeEmitRef = useRef({ vol: 0, time: 0, mutedHint: false, speaking: false });
@@ -75,6 +76,10 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     }, []);
 
     const stopAudioVisualizer = useCallback(() => {
+        if (visualizerUnlockCleanupRef.current) {
+            visualizerUnlockCleanupRef.current();
+            visualizerUnlockCleanupRef.current = null;
+        }
         if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
         if (audioContextRef.current) {
@@ -91,8 +96,30 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
         if (!AudioCtx || !stream?.getAudioTracks().length) return;
         try {
             const ctx = new AudioCtx();
-            if (ctx.state === 'suspended') ctx.resume();
             audioContextRef.current = ctx;
+
+            const resumeOnGesture = () => {
+                if (ctx.state === 'suspended') {
+                    ctx.resume().catch(() => {});
+                }
+                if (ctx.state === 'running' && visualizerUnlockCleanupRef.current) {
+                    visualizerUnlockCleanupRef.current();
+                    visualizerUnlockCleanupRef.current = null;
+                }
+            };
+
+            if (ctx.state === 'suspended') {
+                ctx.resume().catch(() => {});
+                window.addEventListener('pointerdown', resumeOnGesture);
+                window.addEventListener('keydown', resumeOnGesture);
+                window.addEventListener('touchstart', resumeOnGesture);
+                visualizerUnlockCleanupRef.current = () => {
+                    window.removeEventListener('pointerdown', resumeOnGesture);
+                    window.removeEventListener('keydown', resumeOnGesture);
+                    window.removeEventListener('touchstart', resumeOnGesture);
+                };
+            }
+
             const source = ctx.createMediaStreamSource(stream);
             const analyser = ctx.createAnalyser();
             analyser.fftSize = 64;
@@ -108,9 +135,11 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
                     let sum = 0;
                     for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
                     const vol = Math.min(100, Math.round((sum / dataArray.length) * 2.2));
-                    const isMuted = !stream.getAudioTracks()[0]?.enabled;
-                    const speaking = !isMuted && vol > 15;
-                    const mutedHint = isMuted && vol > 25;
+                    const activeTrack = stream.getAudioTracks()[0];
+                    const isMuted = !activeTrack?.enabled;
+                    const isFallback = Boolean(activeTrack?.__isFallback);
+                    const speaking = !isFallback && !isMuted && vol > 15;
+                    const mutedHint = !isFallback && isMuted && vol > 25;
 
                     // Update volume bar state only in Lobby when volume meaningfully changed
                     if (!isInMeetingRef.current && Math.abs(vol - lastVolumeEmitRef.current.vol) >= 5) {
@@ -144,10 +173,13 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
 
     const initMedia = useCallback(async () => {
         const requestId = ++initRequestIdRef.current;
+        if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
+        }
         try {
             const stream = await navigator.mediaDevices.getUserMedia({
                 video: getVideoConstraints(selectedCamera),
-                audio: selectedMicrophone ? { deviceId: { exact: selectedMicrophone }, ...AUDIO_CONSTRAINTS } : AUDIO_CONSTRAINTS
+                audio: getAudioConstraints(selectedMicrophone)
             });
             if (!mountedRef.current || requestId !== initRequestIdRef.current) {
                 stream.getTracks().forEach(t => t.stop());
@@ -162,48 +194,96 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
             await loadDevices();
         } catch (err) {
             if (!mountedRef.current || requestId !== initRequestIdRef.current) return;
-            if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-                setPermissionDenied(true);
-                setMediaError(getFriendlyMediaError(err, 'Camera or microphone'));
+
+            let fallbackStream = null;
+            let videoInitErr = err;
+            let audioInitErr = null;
+
+            try {
+                let vid;
+                try {
+                    vid = await navigator.mediaDevices.getUserMedia({ video: getVideoConstraints(selectedCamera) });
+                } catch (vConstraintErr) {
+                    if (vConstraintErr.name === 'NotAllowedError' || vConstraintErr.name === 'PermissionDeniedError') {
+                        throw vConstraintErr;
+                    }
+                    vid = await navigator.mediaDevices.getUserMedia({ video: true });
+                }
+                if (!mountedRef.current || requestId !== initRequestIdRef.current) {
+                    vid.getTracks().forEach(t => t.stop());
+                    return;
+                }
+                fallbackStream = vid;
+                videoInitErr = null;
+            } catch (vErr) {
+                videoInitErr = vErr;
+            }
+
+            try {
+                let aud;
+                try {
+                    aud = await navigator.mediaDevices.getUserMedia({ audio: getAudioConstraints(selectedMicrophone) });
+                } catch (aConstraintErr) {
+                    if (aConstraintErr.name === 'NotAllowedError' || aConstraintErr.name === 'PermissionDeniedError') {
+                        throw aConstraintErr;
+                    }
+                    try {
+                        aud = await navigator.mediaDevices.getUserMedia({
+                            audio: selectedMicrophone ? { deviceId: { exact: selectedMicrophone } } : true
+                        });
+                    } catch (aDevErr) {
+                        if (aDevErr.name === 'NotAllowedError' || aDevErr.name === 'PermissionDeniedError' || !selectedMicrophone) {
+                            throw aDevErr;
+                        }
+                        aud = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    }
+                }
+                if (!mountedRef.current || requestId !== initRequestIdRef.current) {
+                    aud.getTracks().forEach(t => t.stop());
+                    fallbackStream?.getTracks().forEach(t => t.stop());
+                    return;
+                }
+                audioInitErr = null;
+                if (fallbackStream) {
+                    aud.getAudioTracks().forEach(t => fallbackStream.addTrack(t));
+                } else {
+                    fallbackStream = aud;
+                }
+            } catch (aErr) {
+                audioInitErr = aErr;
+            }
+
+            const isVideoDenied = videoInitErr && (videoInitErr.name === 'NotAllowedError' || videoInitErr.name === 'PermissionDeniedError');
+            const isAudioDenied = audioInitErr && (audioInitErr.name === 'NotAllowedError' || audioInitErr.name === 'PermissionDeniedError');
+
+            if (fallbackStream && fallbackStream.getTracks().length > 0) {
+                localStreamRef.current = fallbackStream;
+                applyStreamPrefsAndSync(fallbackStream);
+                setLocalStream(fallbackStream);
+                setPermissionDenied(false);
+                if (videoInitErr) {
+                    setMediaError(getFriendlyMediaError(videoInitErr, 'Camera'));
+                } else if (audioInitErr) {
+                    setMediaError(getFriendlyMediaError(audioInitErr, 'Microphone'));
+                } else {
+                    setMediaError('');
+                }
+                if (fallbackStream.getAudioTracks().length) {
+                    startAudioVisualizer(fallbackStream);
+                }
+            } else {
+                const allDenied =
+                    (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') &&
+                    (!videoInitErr || isVideoDenied) &&
+                    (!audioInitErr || isAudioDenied);
+                setPermissionDenied(Boolean(allDenied));
                 setVideoEnabled(false);
                 setAudioEnabled(false);
-            } else {
-                let fallbackStream = null;
-                let videoInitErr = err;
-                try {
-                    const vid = await navigator.mediaDevices.getUserMedia({ video: true });
-                    if (!mountedRef.current || requestId !== initRequestIdRef.current) { vid.getTracks().forEach(t => t.stop()); return; }
-                    fallbackStream = vid;
-                    videoInitErr = null;
-                } catch (vErr) {
-                    videoInitErr = vErr;
-                }
-                try {
-                    const aud = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
-                    if (!mountedRef.current || requestId !== initRequestIdRef.current) {
-                        aud.getTracks().forEach(t => t.stop());
-                        fallbackStream?.getTracks().forEach(t => t.stop());
-                        return;
-                    }
-                    if (fallbackStream) {
-                        aud.getAudioTracks().forEach(t => fallbackStream.addTrack(t));
-                    } else {
-                        fallbackStream = aud;
-                    }
-                } catch (e) {}
-                if (fallbackStream) {
-                    localStreamRef.current = fallbackStream;
-                    applyStreamPrefsAndSync(fallbackStream);
-                    setLocalStream(fallbackStream);
-                    setMediaError(videoInitErr ? getFriendlyMediaError(videoInitErr, 'Camera') : '');
-                    if (fallbackStream.getAudioTracks().length) {
-                        startAudioVisualizer(fallbackStream);
-                    }
-                } else {
-                    setVideoEnabled(false);
-                    setAudioEnabled(false);
-                    setMediaError(getFriendlyMediaError(videoInitErr || err, 'Camera'));
-                }
+                setMediaError(
+                    allDenied
+                        ? getFriendlyMediaError(err, 'Camera or microphone')
+                        : getFriendlyMediaError(videoInitErr || audioInitErr || err, videoInitErr ? 'Camera' : 'Microphone')
+                );
             }
             await loadDevices();
         }
@@ -292,21 +372,159 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
         }
     }, [videoEnabled, onTrackReplaced, acquireVideoTrack]);
 
+    const cleanupScreenAudioMixer = useCallback(() => {
+        if (!screenAudioMixerRef.current) return;
+        try { screenAudioMixerRef.current.mixedTrack?.stop(); } catch (e) {}
+        try { screenAudioMixerRef.current.ctx?.close(); } catch (e) {}
+        screenAudioMixerRef.current = null;
+    }, []);
+
+    const startScreenAudioMix = useCallback((screenMediaStream, micTrackOverride = null) => {
+        cleanupScreenAudioMixer();
+        const screenAudioTrack = screenMediaStream?.getAudioTracks?.()[0];
+        if (!screenAudioTrack || screenAudioTrack.readyState !== 'live') return null;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+            onTrackReplaced?.('audio', screenAudioTrack);
+            return screenAudioTrack;
+        }
+        try {
+            const ctx = new AudioCtx();
+            if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+            const dest = ctx.createMediaStreamDestination();
+
+            const screenSrc = ctx.createMediaStreamSource(new MediaStream([screenAudioTrack]));
+            screenSrc.connect(dest);
+
+            const micTrack = micTrackOverride || localStreamRef.current?.getAudioTracks?.()[0];
+            if (micTrack && micTrack.readyState === 'live' && !micTrack.__isFallback) {
+                const micSrc = ctx.createMediaStreamSource(new MediaStream([micTrack]));
+                micSrc.connect(dest);
+            }
+
+            const mixedTrack = dest.stream.getAudioTracks()[0];
+            if (mixedTrack) {
+                screenAudioMixerRef.current = { ctx, mixedTrack };
+                onTrackReplaced?.('audio', mixedTrack);
+                return mixedTrack;
+            }
+            try { ctx.close(); } catch (e) {}
+        } catch (e) {
+            onTrackReplaced?.('audio', screenAudioTrack);
+            return screenAudioTrack;
+        }
+        return null;
+    }, [cleanupScreenAudioMixer, onTrackReplaced]);
+
+    const acquireAudioTrack = useCallback(async (micId = selectedMicrophone) => {
+        if (acquiringAudioRef.current) return false;
+        if (!navigator.mediaDevices?.getUserMedia) {
+            setMediaError('Microphone access requires HTTPS or localhost.');
+            return false;
+        }
+        acquiringAudioRef.current = true;
+        try {
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ audio: getAudioConstraints(micId) });
+            } catch (constraintErr) {
+                if (constraintErr.name === 'NotAllowedError' || constraintErr.name === 'PermissionDeniedError') {
+                    throw constraintErr;
+                }
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        audio: micId ? { deviceId: { exact: micId } } : true
+                    });
+                } catch (deviceErr) {
+                    if (deviceErr.name === 'NotAllowedError' || deviceErr.name === 'PermissionDeniedError' || !micId) {
+                        throw deviceErr;
+                    }
+                    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                }
+            }
+            const newTrack = stream.getAudioTracks()[0];
+            if (!newTrack) return false;
+            if (!mountedRef.current) { stream.getTracks().forEach(t => t.stop()); return false; }
+
+            if (!localStreamRef.current) {
+                localStreamRef.current = new MediaStream([newTrack]);
+            } else {
+                const oldTrack = localStreamRef.current.getAudioTracks()[0];
+                if (oldTrack) {
+                    localStreamRef.current.removeTrack(oldTrack);
+                    try { oldTrack.stop(); } catch (e) {}
+                }
+                localStreamRef.current.addTrack(newTrack);
+            }
+            newTrack.enabled = true;
+            const nextStream = new MediaStream(localStreamRef.current.getTracks());
+            localStreamRef.current = nextStream;
+            setLocalStream(nextStream);
+            setAudioEnabled(true);
+            setPermissionDenied(false);
+            setMediaError('');
+            startAudioVisualizer(nextStream);
+            if (screenStreamRef.current?.getAudioTracks?.().length) {
+                startScreenAudioMix(screenStreamRef.current, newTrack);
+            } else {
+                onTrackReplaced?.('audio', newTrack);
+            }
+            loadDevices();
+            return true;
+        } catch (err) {
+            if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+                setPermissionDenied(true);
+            }
+            setMediaError(getFriendlyMediaError(err, 'Microphone'));
+            setAudioEnabled(false);
+            return false;
+        } finally {
+            acquiringAudioRef.current = false;
+        }
+    }, [selectedMicrophone, onTrackReplaced, startAudioVisualizer, startScreenAudioMix, loadDevices]);
+
     const switchMicrophone = useCallback(async (deviceId) => {
         setSelectedMicrophone(deviceId);
-        if (!localStreamRef.current) return;
+        if (!localStreamRef.current) {
+            await acquireAudioTrack(deviceId);
+            return;
+        }
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId }, ...AUDIO_CONSTRAINTS } });
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ audio: getAudioConstraints(deviceId) });
+            } catch (constraintErr) {
+                if (constraintErr.name === 'NotAllowedError' || constraintErr.name === 'PermissionDeniedError') {
+                    throw constraintErr;
+                }
+                stream = await navigator.mediaDevices.getUserMedia({
+                    audio: deviceId ? { deviceId: { exact: deviceId } } : true
+                });
+            }
             const newTrack = stream.getAudioTracks()[0];
+            if (!newTrack) return;
+            if (!mountedRef.current) { stream.getTracks().forEach(t => t.stop()); return; }
+
             const oldTrack = localStreamRef.current.getAudioTracks()[0];
-            if (oldTrack) { localStreamRef.current.removeTrack(oldTrack); oldTrack.stop(); }
+            const shouldEnable = oldTrack?.__isFallback ? true : audioEnabled;
+            if (oldTrack) { localStreamRef.current.removeTrack(oldTrack); try { oldTrack.stop(); } catch (e) {} }
             localStreamRef.current.addTrack(newTrack);
-            newTrack.enabled = audioEnabled;
-            setLocalStream(new MediaStream(localStreamRef.current.getTracks()));
-            startAudioVisualizer(localStreamRef.current);
-            onTrackReplaced?.('audio', newTrack);
-        } catch (e) {}
-    }, [audioEnabled, startAudioVisualizer, onTrackReplaced]);
+            newTrack.enabled = shouldEnable;
+            const nextStream = new MediaStream(localStreamRef.current.getTracks());
+            localStreamRef.current = nextStream;
+            setAudioEnabled(shouldEnable);
+            setLocalStream(nextStream);
+            setMediaError('');
+            startAudioVisualizer(nextStream);
+            if (screenStreamRef.current?.getAudioTracks?.().length) {
+                startScreenAudioMix(screenStreamRef.current, newTrack);
+            } else {
+                onTrackReplaced?.('audio', newTrack);
+            }
+        } catch (err) {
+            setMediaError(getFriendlyMediaError(err, 'Microphone'));
+        }
+    }, [audioEnabled, acquireAudioTrack, startAudioVisualizer, startScreenAudioMix, onTrackReplaced]);
 
     const switchSpeaker = useCallback(async (deviceId) => {
         setSelectedSpeaker(deviceId);
@@ -329,12 +547,27 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
     }, [acquireVideoTrack, selectedCamera]);
 
     const toggleAudio = useCallback(() => {
-        const track = localStreamRef.current?.getAudioTracks()[0];
-        if (track) { track.enabled = !track.enabled; setAudioEnabled(track.enabled); return track.enabled; }
+        const track = localStreamRef.current?.getAudioTracks?.()[0];
+        if (track && track.readyState === 'live' && !track.__isFallback) {
+            track.enabled = !track.enabled;
+            setAudioEnabled(track.enabled);
+            setMediaError('');
+            return track.enabled;
+        }
+        // Recover missing, ended, or synthetic fallback microphone tracks on user click
+        acquireAudioTrack(selectedMicrophone);
+        return false;
+    }, [acquireAudioTrack, selectedMicrophone]);
+
+    const muteAudio = useCallback(() => {
+        const tracks = localStreamRef.current?.getAudioTracks?.() || [];
+        tracks.forEach((t) => { t.enabled = false; });
+        setAudioEnabled(false);
         return false;
     }, []);
 
     const stopScreenShare = useCallback(() => {
+        cleanupScreenAudioMixer();
         if (!screenStreamRef.current) return;
         screenStreamRef.current.getTracks().forEach(t => {
             try {
@@ -346,15 +579,17 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
         setScreenStream(null);
         setIsScreenSharing(false);
 
-        // Switch back to camera video track
+        // Switch back to camera video track and pure mic audio track
         const cam = localStreamRef.current?.getVideoTracks()[0];
         if (cam) {
             onTrackReplaced?.('video', cam, { isScreenSharing: false });
         } else {
             onTrackReplaced?.('video', null, { isScreenSharing: false });
         }
+        const mic = localStreamRef.current?.getAudioTracks()[0] || null;
+        onTrackReplaced?.('audio', mic);
         onScreenShareEnded?.();
-    }, [onTrackReplaced, onScreenShareEnded]);
+    }, [cleanupScreenAudioMixer, onTrackReplaced, onScreenShareEnded]);
 
     const startScreenShare = useCallback(async () => {
         try {
@@ -400,14 +635,18 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
             };
 
             onTrackReplaced?.('video', track, { isScreenSharing: true });
+            if (stream.getAudioTracks().length > 0) {
+                startScreenAudioMix(stream);
+            }
             return stream;
         } catch (e) {
             console.warn('[useMedia] Screen share cancelled or rejected:', e);
             return null;
         }
-    }, [onTrackReplaced, stopScreenShare]);
+    }, [onTrackReplaced, startScreenAudioMix, stopScreenShare]);
 
     const stopAllMedia = useCallback(() => {
+        cleanupScreenAudioMixer();
         stopAudioVisualizer();
         localStreamRef.current?.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
         if (screenStreamRef.current) {
@@ -416,7 +655,7 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
             });
             screenStreamRef.current = null;
         }
-    }, [stopAudioVisualizer]);
+    }, [cleanupScreenAudioMixer, stopAudioVisualizer]);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -432,6 +671,6 @@ export default function useMedia({ onTrackReplaced, onSpeakingStateChange, onScr
         localStream, screenStream, videoEnabled, audioEnabled, isScreenSharing, permissionDenied, mediaError, setMediaError,
         videoDevices, audioInputDevices, audioOutputDevices, selectedCamera, selectedMicrophone, selectedSpeaker,
         audioVolume, showMutedHint, setShowMutedHint, initMedia, joinWithoutMedia, loadDevices, switchCamera, switchMicrophone, switchSpeaker,
-        toggleVideo, toggleAudio, startScreenShare, stopScreenShare, stopAudioVisualizer, stopAllMedia
+        toggleVideo, toggleAudio, muteAudio, startScreenShare, stopScreenShare, stopAudioVisualizer, stopAllMedia
     };
 }

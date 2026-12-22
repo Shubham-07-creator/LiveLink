@@ -26,6 +26,8 @@ export default function Stage({
   pinnedUser = null,
   spotlightUser = null,
   activePresenterId = null,
+  selectedSpeaker = "",
+  onAudioAutoplayBlocked,
   onPinUser,
   onSpotlightUser
 }) {
@@ -62,6 +64,7 @@ export default function Stage({
         isHost: Boolean(hostSocketId && r.socketId === hostSocketId),
         isVideoOff: (mState && hasVideoTrack) ? !mState.videoEnabled : !r.videoEnabled,
         isMuted: mState ? !mState.audioEnabled : false,
+        trackSignature: r.trackSignature || "",
         isSpeaking: Boolean(activeSpeakingPeers[r.socketId]),
         isHandRaised: Boolean(raisedHands[r.socketId]),
         quality: peerQualities[r.socketId]?.quality || overallQuality
@@ -170,6 +173,9 @@ export default function Stage({
                     isHandRaised={part.isHandRaised}
                     showSpotlight={Boolean(isHost && getRealId(part))}
                     networkQuality={part.quality}
+                    selectedSpeaker={selectedSpeaker}
+                    trackSignature={part.trackSignature}
+                    onAudioAutoplayBlocked={onAudioAutoplayBlocked}
                     onPin={() => onPinUser?.(pinnedUser === part.socketId ? null : part.socketId)}
                     onSpotlight={() => toggleSpotlightFor(part)}
                   />
@@ -197,6 +203,9 @@ export default function Stage({
               isScreenShare={heroParticipant === remoteScreenParticipant}
               showSpotlight={Boolean(isHost && getRealId(heroParticipant))}
               networkQuality={heroParticipant.quality}
+              selectedSpeaker={selectedSpeaker}
+              trackSignature={heroParticipant.trackSignature}
+              onAudioAutoplayBlocked={onAudioAutoplayBlocked}
               onPin={() => onPinUser?.(pinnedUser === heroParticipant.socketId ? null : heroParticipant.socketId)}
               onSpotlight={() => toggleSpotlightFor(heroParticipant)}
             />
@@ -219,6 +228,9 @@ export default function Stage({
                     isHandRaised={part.isHandRaised}
                     showSpotlight={Boolean(isHost && getRealId(part))}
                     networkQuality={part.quality}
+                    selectedSpeaker={selectedSpeaker}
+                    trackSignature={part.trackSignature}
+                    onAudioAutoplayBlocked={onAudioAutoplayBlocked}
                     onPin={() => onPinUser?.(pinnedUser === part.socketId ? null : part.socketId)}
                     onSpotlight={() => toggleSpotlightFor(part)}
                   />
@@ -270,6 +282,9 @@ export default function Stage({
                   isScreenShare={Boolean(activePresenterId && part.socketId === activePresenterId)}
                   showSpotlight={Boolean(isHost && getRealId(part))}
                   networkQuality={part.quality}
+                  selectedSpeaker={selectedSpeaker}
+                  trackSignature={part.trackSignature}
+                  onAudioAutoplayBlocked={onAudioAutoplayBlocked}
                   onPin={() => onPinUser?.(pinnedUser === part.socketId ? null : part.socketId)}
                   onSpotlight={() => toggleSpotlightFor(part)}
                 />

@@ -156,13 +156,15 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
                 } catch (e) {}
             });
         }
-        // Ensure a video sender exists even if user joined with camera muted/off so replaceTrack works seamlessly
-        if (!peerEntry.senders['video']) {
-            try {
-                const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
-                peerEntry.senders['video'] = videoTransceiver.sender;
-            } catch (e) {}
-        }
+        // Ensure audio and video senders exist even if user joined without mic/cam so replaceTrack works without renegotiation
+        ['audio', 'video'].forEach((kind) => {
+            if (!peerEntry.senders[kind]) {
+                try {
+                    const transceiver = pc.addTransceiver(kind, { direction: 'sendrecv' });
+                    peerEntry.senders[kind] = transceiver.sender;
+                } catch (e) {}
+            }
+        });
 
         // Codec preferences: prefer H.264 first on mobile, VP8 first on desktop; VP9/AV1 last
         try {
@@ -189,7 +191,8 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
                         : [...vp8Codecs, ...h264Codecs, ...otherCodecs, ...vp9Codecs, ...av1Codecs];
 
                     pc.getTransceivers().forEach(transceiver => {
-                        if (transceiver.sender?.track?.kind === "video" && typeof transceiver.setCodecPreferences === "function") {
+                        const kind = transceiver.sender?.track?.kind || transceiver.receiver?.track?.kind;
+                        if (kind === "video" && typeof transceiver.setCodecPreferences === "function") {
                             try { transceiver.setCodecPreferences(sortedCodecs); } catch (e) {}
                         }
                     });
@@ -241,18 +244,30 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
             if (!peerEntry.remoteStream) {
                 peerEntry.remoteStream = new MediaStream();
             }
+            peerEntry.remoteStream.getTracks().forEach((existing) => {
+                if (existing.kind === event.track.kind && existing.readyState === 'ended' && existing.id !== event.track.id) {
+                    peerEntry.remoteStream.removeTrack(existing);
+                }
+            });
             if (!peerEntry.remoteStream.getTracks().some(t => t.id === event.track.id)) {
                 peerEntry.remoteStream.addTrack(event.track);
             }
+            if (event.streams && event.streams[0]) {
+                event.streams[0].getTracks().forEach((t) => {
+                    if (!peerEntry.remoteStream.getTracks().some(existing => existing.id === t.id)) {
+                        peerEntry.remoteStream.addTrack(t);
+                    }
+                });
+            }
 
-            const streamToUse = (event.streams && event.streams[0]) ? event.streams[0] : peerEntry.remoteStream;
+            const streamToUse = peerEntry.remoteStream;
 
             const syncRemoteVideo = () => {
                 // Guard against late async track.onended/onmute events firing after closePeer removed this peer
                 if (peersRef.current[peerId] !== peerEntry) return;
                 const videoTracks = streamToUse.getVideoTracks();
                 const hasVideo = videoTracks.length > 0 && videoTracks.some(t => t.readyState === 'live' && t.enabled !== false);
-                const sig = streamToUse.getTracks().map(t => `${t.id}:${t.readyState}:${t.muted}`).join('|');
+                const sig = streamToUse.getTracks().map(t => `${t.id}:${t.kind}:${t.readyState}:${t.muted}`).join('|');
 
                 setRemoteVideos(prev => {
                     const existingIndex = prev.findIndex(v => v.socketId === peerId);
@@ -383,7 +398,10 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
         const promises = Object.values(peersRef.current).map(async (peer) => {
             let sender = peer.senders?.[kind];
             if (!sender && peer.pc) {
-                const existing = peer.pc.getSenders?.().find(s => s.track?.kind === kind || (s.track === null && kind === 'video'));
+                const matchedTransceiver = peer.pc.getTransceivers?.().find(
+                    t => t.sender?.track?.kind === kind || t.receiver?.track?.kind === kind
+                );
+                const existing = matchedTransceiver?.sender || peer.pc.getSenders?.().find(s => s.track?.kind === kind);
                 if (existing) {
                     if (!peer.senders) peer.senders = {};
                     peer.senders[kind] = existing;
@@ -393,6 +411,17 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
             if (sender && typeof sender.replaceTrack === 'function') {
                 try {
                     await sender.replaceTrack(newTrack || null);
+
+                    if (kind === 'audio' && newTrack && typeof sender.getParameters === 'function') {
+                        try {
+                            const audioParams = sender.getParameters();
+                            if (audioParams) {
+                                if (!audioParams.encodings || audioParams.encodings.length === 0) audioParams.encodings = [{}];
+                                audioParams.encodings[0].networkPriority = 'high';
+                                await sender.setParameters(audioParams);
+                            }
+                        } catch (aErr) {}
+                    }
 
                     // Step 3: Screen share degradationPreference 'maintain-resolution' vs camera 'maintain-framerate'
                     if (kind === 'video' && typeof sender.getParameters === 'function') {
@@ -485,7 +514,16 @@ export default function usePeers({ sendSignal, localStream, myId, onPeerStream, 
         Object.values(peersRef.current).forEach((peer) => {
             if (!peer.pc) return;
             tracks.forEach((track) => {
-                const sender = peer.senders?.[track.kind];
+                let sender = peer.senders?.[track.kind];
+                if (!sender) {
+                    const matched = peer.pc.getTransceivers?.().find(
+                        t => t.sender?.track?.kind === track.kind || t.receiver?.track?.kind === track.kind
+                    );
+                    if (matched?.sender) {
+                        sender = matched.sender;
+                        peer.senders[track.kind] = sender;
+                    }
+                }
                 if (sender && typeof sender.replaceTrack === 'function') {
                     if (sender.track !== track) {
                         sender.replaceTrack(track).catch(() => {});

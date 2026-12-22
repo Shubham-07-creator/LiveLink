@@ -94,6 +94,7 @@ export default function VideoMeet() {
     const [lobbyParticipants, setLobbyParticipants] = useState([]);
     const [roomFullInfo, setRoomFullInfo] = useState(null);
     const [duplicateTab, setDuplicateTab] = useState(false);
+    const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
     const [toast, setToast] = useState({ open: false, message: '', severity: 'info' });
 
     const recorderRef = useRef(new MeetingRecorder());
@@ -182,7 +183,11 @@ export default function VideoMeet() {
         },
         onUserLeft: (leftId) => peersRef.current?.closePeer(leftId),
         onForceMute: () => {
-            if (media.audioEnabled) handleToggleAudio();
+            if (media.audioEnabled) {
+                media.muteAudio?.();
+            }
+            mediaStateSyncRef.current = { ...mediaStateSyncRef.current, audioEnabled: false };
+            signalingRef.current?.sendMediaState?.(mediaStateSyncRef.current);
             setToast({ open: true, message: "You were muted by the meeting host.", severity: 'warning' });
         },
         onForceVideoOff: ({ requestedBy }) => {
@@ -459,6 +464,17 @@ export default function VideoMeet() {
         }
     };
 
+    const handleAudioAutoplayBlocked = useCallback((blocked) => {
+        setAudioPlaybackBlocked(Boolean(blocked));
+    }, []);
+
+    const handleResumeBlockedAudio = useCallback(() => {
+        document.querySelectorAll('audio[data-remote-audio="true"], video').forEach((el) => {
+            el.play?.().catch(() => {});
+        });
+        setAudioPlaybackBlocked(false);
+    }, []);
+
     const togglePiP = useCallback(async () => {
         if (!document.pictureInPictureEnabled) {
             setToast({ open: true, message: "Picture-in-picture is not supported in this browser.", severity: 'warning' });
@@ -469,7 +485,7 @@ export default function VideoMeet() {
                 await document.exitPictureInPicture();
             } else {
                 const videoEls = document.querySelectorAll('video');
-                const targetVideo = Array.from(videoEls).find(v => !v.muted && v.srcObject) || videoEls[0];
+                const targetVideo = Array.from(videoEls).find(v => v.dataset.remote === 'true' && v.srcObject) || Array.from(videoEls).find(v => !v.muted && v.srcObject) || videoEls[0];
                 if (targetVideo) {
                     await targetVideo.requestPictureInPicture();
                 } else {
@@ -637,6 +653,41 @@ export default function VideoMeet() {
                         </Box>
                     )}
 
+                    {audioPlaybackBlocked && (
+                        <Box
+                            role="status"
+                            sx={{
+                                position: 'absolute',
+                                top: { xs: 108, sm: 112 },
+                                left: '50%',
+                                transform: 'translateX(-50%)',
+                                zIndex: 36,
+                                bgcolor: 'rgba(15, 23, 42, 0.94)',
+                                border: '1px solid rgba(96, 165, 250, 0.55)',
+                                borderRadius: tokens.radii.pill,
+                                px: 2,
+                                py: 0.75,
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 1.5,
+                                maxWidth: '92vw',
+                                boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+                                backdropFilter: 'blur(8px)'
+                            }}
+                        >
+                            <Typography sx={{ fontSize: '12px', fontWeight: 600, color: '#e2e8f0' }}>
+                                Call audio is paused by your browser.
+                            </Typography>
+                            <Button
+                                variant="primary"
+                                size="small"
+                                onClick={handleResumeBlockedAudio}
+                            >
+                                Enable sound
+                            </Button>
+                        </Box>
+                    )}
+
                     <Stage localStream={media.localStream} screenStream={media.screenStream} isScreenSharing={media.isScreenSharing}
                         remoteVideos={peers.remoteVideos} remoteMediaStates={signaling.remoteMediaStates}
                         localName={displayName} localAvatar={userData?.avatar}
@@ -647,6 +698,8 @@ export default function VideoMeet() {
                         raisedHands={signaling.raisedHands} isLocalHandRaised={signaling.isHandRaised} viewMode={viewMode}
                         pinnedUser={pinnedUser} spotlightUser={signaling.spotlightUser}
                         activePresenterId={signaling.activePresenter?.presenterId}
+                        selectedSpeaker={media.selectedSpeaker}
+                        onAudioAutoplayBlocked={handleAudioAutoplayBlocked}
                         onPinUser={setPinnedUser} onSpotlightUser={signaling.spotlightParticipant}
                         isHost={signaling.isHost} />
 

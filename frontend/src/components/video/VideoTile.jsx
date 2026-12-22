@@ -26,10 +26,14 @@ export default function VideoTile({
   isScreenShare = false,
   showSpotlight = false,
   networkQuality = "Good",
+  selectedSpeaker = "",
+  trackSignature = "",
+  onAudioAutoplayBlocked,
   onPin,
   onSpotlight
 }) {
   const videoRef = useRef(null);
+  const audioRef = useRef(null);
   const callTokens = tokens?.colors?.call || tokens?.call || {};
 
   // Auto-detect whether this tile contains a screen share track (either locally marked, contentHint detail, or remote displaySurface/label)
@@ -50,9 +54,11 @@ export default function VideoTile({
     }
 
     const playVideo = () => {
+      if (isVideoOff) return;
       videoEl.play().catch((err) => {
-        // Autoplay policy or pause - harmless warning
-        console.warn("[VideoTile] Play deferred or pending gesture:", err?.message);
+        if (err?.name !== "AbortError") {
+          console.warn("[VideoTile] Video play deferred:", err?.message);
+        }
       });
     };
 
@@ -64,7 +70,88 @@ export default function VideoTile({
     return () => {
       if (videoEl) videoEl.onloadedmetadata = null;
     };
-  }, [stream, isVideoOff]);
+  }, [stream, isVideoOff, trackSignature]);
+
+  useEffect(() => {
+    if (isLocal) return;
+    const audioEl = audioRef.current;
+    if (!audioEl || !stream) return;
+
+    let cancelled = false;
+    const gestureHandler = { fn: null };
+
+    const removeGestureRetry = () => {
+      if (!gestureHandler.fn) return;
+      window.removeEventListener("pointerdown", gestureHandler.fn);
+      window.removeEventListener("keydown", gestureHandler.fn);
+      window.removeEventListener("touchstart", gestureHandler.fn);
+      gestureHandler.fn = null;
+    };
+
+    const applySink = () => {
+      if (selectedSpeaker && typeof audioEl.setSinkId === "function") {
+        audioEl.setSinkId(selectedSpeaker).catch((err) => {
+          console.warn("[VideoTile] setSinkId failed:", err?.message);
+        });
+      }
+    };
+
+    const attemptAudioPlay = () => {
+      if (cancelled || !audioEl.srcObject) return;
+      const hasAudioTracks = stream.getAudioTracks && stream.getAudioTracks().length > 0;
+      if (!hasAudioTracks) return;
+
+      applySink();
+      const playPromise = audioEl.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        playPromise
+          .then(() => {
+            if (!cancelled) {
+              removeGestureRetry();
+              onAudioAutoplayBlocked?.(false);
+            }
+          })
+          .catch((err) => {
+            if (cancelled || err?.name === "AbortError") return;
+            console.warn("[VideoTile] Remote audio play deferred pending gesture:", err?.message);
+            if (err?.name === "NotAllowedError") {
+              onAudioAutoplayBlocked?.(true);
+              if (!gestureHandler.fn) {
+                gestureHandler.fn = () => {
+                  removeGestureRetry();
+                  attemptAudioPlay();
+                };
+                window.addEventListener("pointerdown", gestureHandler.fn);
+                window.addEventListener("keydown", gestureHandler.fn);
+                window.addEventListener("touchstart", gestureHandler.fn);
+              }
+            }
+          });
+      }
+    };
+
+    if (audioEl.srcObject !== stream) {
+      audioEl.srcObject = stream;
+    }
+    audioEl.muted = false;
+
+    const handleAddTrack = (e) => {
+      if (e?.track?.kind === "audio") {
+        attemptAudioPlay();
+      }
+    };
+
+    audioEl.onloadedmetadata = attemptAudioPlay;
+    stream.addEventListener?.("addtrack", handleAddTrack);
+    attemptAudioPlay();
+
+    return () => {
+      cancelled = true;
+      audioEl.onloadedmetadata = null;
+      stream.removeEventListener?.("addtrack", handleAddTrack);
+      removeGestureRetry();
+    };
+  }, [isLocal, stream, selectedSpeaker, trackSignature, onAudioAutoplayBlocked]);
 
   const handlePiP = async (e) => {
     e.stopPropagation();
@@ -109,12 +196,13 @@ export default function VideoTile({
         transition: `border 0.2s ease, box-shadow 0.2s ease`
       }}
     >
-      {/* Video Element */}
+      {/* Video Element (always muted; remote audio plays via dedicated <audio> so camera-off or hero/thumbnail swaps never interrupt sound) */}
       <video
         ref={videoRef}
         autoPlay
         playsInline
-        muted={isLocal}
+        muted={true}
+        data-remote={String(!isLocal)}
         style={{
           width: "100%",
           height: "100%",
@@ -126,6 +214,16 @@ export default function VideoTile({
           backgroundColor: isScreen ? "#000000" : "transparent"
         }}
       />
+
+      {/* Dedicated Remote Audio Element so audio stays live even when remote camera is off */}
+      {!isLocal && (
+        <audio
+          ref={audioRef}
+          autoPlay
+          playsInline
+          data-remote-audio="true"
+        />
+      )}
 
       {/* Initials Avatar fallback when camera is off */}
       {isVideoOff && (
